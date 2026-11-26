@@ -280,7 +280,7 @@ wheels = [
 [[package]]
 name = "forkworld"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "modal" },
 ]

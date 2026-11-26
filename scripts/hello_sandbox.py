@@ -1,4 +1,4 @@
-"""Day 1 probe: run a sandbox, fork it, and check the behaviour we plan to rely on.
+"""Probe: run a sandbox, fork it, and check the behaviour we plan to rely on.
 
     uv run python scripts/hello_sandbox.py
 
