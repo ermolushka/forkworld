@@ -11,6 +11,11 @@ CPU = 4.0
 MEMORY = 16 * 1024  # MiB
 CONTEXT = 16384
 
+# Sampling for rollouts. Hotter than the model card's non-thinking values (0.7, 0.8, 20):
+# on the smoke tasks, 10 of 20 had mixed results across attempts instead of 1, which
+# forking needs, and the solve rate held.
+SAMPLING = {"temperature": 1.3, "top_p": 0.95, "top_k": 50}
+
 MODELS = {  # name -> pinned Hugging Face revision
     "Qwen/Qwen3-0.6B": "c1899de289a04d12100db370d81485cdf75e47ca",
     "Qwen/Qwen3-1.7B": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
@@ -60,10 +65,9 @@ class Policy:
         tools: list[dict],
         max_tokens: int = 1024,
         seed: int = 0,
-        # Defaults are the model card's values for non-thinking mode.
-        temperature: float = 0.7,
-        top_p: float = 0.8,
-        top_k: int = 20,
+        temperature: float = SAMPLING["temperature"],
+        top_p: float = SAMPLING["top_p"],
+        top_k: int = SAMPLING["top_k"],
     ) -> list[dict]:
         """One reply per conversation: {text, prompt_tokens, output_tokens, finish}."""
         from vllm import SamplingParams

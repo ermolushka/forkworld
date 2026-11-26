@@ -36,14 +36,14 @@ NO_REPEAT = SYSTEM + (
     " the tests again. Never repeat a call you have already made unless a file has changed."
 )
 CALL = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
-DEFAULT = dict(temperature=0.7, top_p=0.8, top_k=20)
+CARD = dict(temperature=0.7, top_p=0.8, top_k=20)  # model card, non-thinking mode
 HOT = dict(temperature=1.0, top_p=0.95, top_k=50)
-HOTTER = dict(temperature=1.3, top_p=0.95, top_k=50)
+HOTTER = policy.SAMPLING  # the rollout default
 CONFIGS = {
-    "baseline": (SYSTEM, DEFAULT),
+    "baseline": (SYSTEM, CARD),
     "hot": (SYSTEM, HOT),
     "hotter": (SYSTEM, HOTTER),
-    "norepeat": (NO_REPEAT, DEFAULT),
+    "norepeat": (NO_REPEAT, CARD),
     "hot-norepeat": (NO_REPEAT, HOT),
     "hotter-norepeat": (NO_REPEAT, HOTTER),
 }
@@ -195,7 +195,7 @@ def summarize(runs: list[Run]) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--models", nargs="+", default=list(policy.MODELS), choices=list(policy.MODELS))
-    parser.add_argument("--configs", nargs="+", default=["baseline"], choices=list(CONFIGS))
+    parser.add_argument("--configs", nargs="+", default=["hotter"], choices=list(CONFIGS))
     parser.add_argument("--tasks", type=int, default=len(TASKS))
     parser.add_argument("--samples", type=int, default=4)
     parser.add_argument("--max-steps", type=int, default=10)
