@@ -1,0 +1,17 @@
+# private notes
+PROJECT.md
+PHASE1_PLAN.md
+docs/modal_notes.md
+
+# secrets
+.env
+.env.*
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# local run output
+runs/
