@@ -1,0 +1,142 @@
+{
+  "per_package": 20,
+  "seed": 0,
+  "packages": {
+    "bank": {
+      "candidates": 53,
+      "valid_singles": 53,
+      "tasks": 20
+    },
+    "cart": {
+      "candidates": 63,
+      "valid_singles": 56,
+      "tasks": 20
+    },
+    "cipher": {
+      "candidates": 38,
+      "valid_singles": 37,
+      "tasks": 20
+    },
+    "elevator": {
+      "candidates": 60,
+      "valid_singles": 57,
+      "tasks": 20
+    },
+    "gradebook": {
+      "candidates": 45,
+      "valid_singles": 40,
+      "tasks": 20
+    },
+    "grid": {
+      "candidates": 77,
+      "valid_singles": 71,
+      "tasks": 20
+    },
+    "inventory": {
+      "candidates": 33,
+      "valid_singles": 33,
+      "tasks": 20
+    },
+    "library": {
+      "candidates": 64,
+      "valid_singles": 54,
+      "tasks": 20
+    },
+    "parking": {
+      "candidates": 59,
+      "valid_singles": 57,
+      "tasks": 20
+    },
+    "playlist": {
+      "candidates": 49,
+      "valid_singles": 47,
+      "tasks": 20
+    },
+    "recipe": {
+      "candidates": 47,
+      "valid_singles": 43,
+      "tasks": 20
+    },
+    "roman": {
+      "candidates": 69,
+      "valid_singles": 67,
+      "tasks": 20
+    },
+    "router": {
+      "candidates": 34,
+      "valid_singles": 34,
+      "tasks": 20
+    },
+    "rpn": {
+      "candidates": 71,
+      "valid_singles": 59,
+      "tasks": 20
+    },
+    "salesreport": {
+      "candidates": 51,
+      "valid_singles": 51,
+      "tasks": 20
+    },
+    "scheduler": {
+      "candidates": 75,
+      "valid_singles": 66,
+      "tasks": 20
+    },
+    "shipping": {
+      "candidates": 49,
+      "valid_singles": 41,
+      "tasks": 20
+    },
+    "textstats": {
+      "candidates": 27,
+      "valid_singles": 26,
+      "tasks": 20
+    },
+    "tictactoe": {
+      "candidates": 55,
+      "valid_singles": 48,
+      "tasks": 20
+    },
+    "timesheet": {
+      "candidates": 67,
+      "valid_singles": 60,
+      "tasks": 20
+    }
+  },
+  "train": {
+    "tasks": 280,
+    "packages": 14,
+    "bugs_per_task": {
+      "1": 168,
+      "2": 84,
+      "3": 28
+    },
+    "bug_kinds": {
+      "broken_import": 56,
+      "deleted_line": 88,
+      "off_by_one": 78,
+      "operator": 85,
+      "sabotaged_config": 26,
+      "swapped_args": 57,
+      "wrong_default": 30
+    }
+  },
+  "heldout": {
+    "tasks": 120,
+    "packages": 6,
+    "bugs_per_task": {
+      "1": 72,
+      "2": 36,
+      "3": 12
+    },
+    "bug_kinds": {
+      "broken_import": 32,
+      "deleted_line": 38,
+      "off_by_one": 32,
+      "operator": 32,
+      "sabotaged_config": 13,
+      "swapped_args": 31,
+      "wrong_default": 2
+    }
+  }
+}
