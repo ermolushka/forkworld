@@ -1,6 +1,6 @@
 import pytest
 
-from forkworld.agent import Episode, parse_tool_calls
+from forkworld.agent import Call, Episode, execute, parse_tool_calls
 from forkworld.score import report_passes
 from forkworld.tasks.smoke import TASKS
 from forkworld.world import Result, resolve
@@ -20,6 +20,10 @@ class FakeWorld:
     def write_file(self, path, content):
         resolve(path)
         self.writes[path] = content
+
+    def read_source(self, path):
+        resolve(path)
+        return self.writes[path]
 
 
 def test_parses_valid_call():
@@ -59,6 +63,21 @@ def test_episode_stops_at_step_limit_and_reports_bad_paths():
     episode.step(call('{"name": "write_file", "arguments": {"path": "../etc/x", "content": ""}}'))
     assert episode.done == "step limit"
     assert "outside /workspace" in episode.messages[-1]["content"]
+
+
+def test_edit_replaces_text_that_appears_once():
+    world = FakeWorld()
+    world.write_file("a.py", "x = 1\ny = 1\n")
+
+    def edit(old, new):
+        return execute(world, Call("edit_file", {"path": "a.py", "old": old, "new": new}))
+
+    assert edit("x = 1", "x = 2") == "edited a.py"
+    assert world.writes["a.py"] == "x = 2\ny = 1\n"
+    for old, times in [("missing", 0), (" = ", 2), ("", 0)]:
+        assert f"appears {times} times" in edit(old, "z")
+    assert world.writes["a.py"] == "x = 2\ny = 1\n"
+    assert edit("y = 1", "y = 1").startswith("error: old and new are the same")
 
 
 def test_solution_is_not_shown_to_the_agent():

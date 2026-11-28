@@ -8,6 +8,8 @@ import json
 import re
 from dataclasses import dataclass, field
 
+from modal.exception import SandboxFilesystemError
+
 from forkworld.tasks import Task
 
 
@@ -35,22 +37,31 @@ TOOLS = [
         path="Path relative to /workspace.",
         content="The complete new file content.",
     ),
+    _tool(
+        "edit_file",
+        "Replace one exact piece of text in a file and keep the rest.",
+        path="Path relative to /workspace.",
+        old="Text to replace, copied exactly. It must appear once.",
+        new="The text to put in its place.",
+    ),
     _tool("run_tests", "Run the test suite and show the output."),
     _tool("submit", "Finish the task. Call this once the tests pass."),
 ]
+WRITE_TOOLS = frozenset({"write_file", "edit_file"})  # bash can change files too
 _REQUIRED = {t["function"]["name"]: t["function"]["parameters"]["required"] for t in TOOLS}
 
 SYSTEM = (
     "You fix bugs in a small Python project located in /workspace. "
-    "Some tests fail because of a bug in the source code. "
-    "Find the bug and fix the source code. Do not edit the tests. "
+    "Some tests fail because of one or more bugs in the source code. "
+    "Find the bugs and fix the source code. Do not edit the tests. "
     "Use one tool call per reply. When all tests pass, call submit."
 )
 
 NUDGE = "Reply with a tool call."
-TEST_COMMAND = "python -m pytest -q -p no:cacheprovider"
+TEST_COMMAND = "python -m pytest -q -p no:cacheprovider --tb=short"
+MAX_STEPS = 15  # model replies per episode
 
-_CALL = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+CALL = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -61,7 +72,7 @@ class Call:
 
 def parse_tool_calls(text: str) -> tuple[list[Call], list[str]]:
     """Return the valid calls in a reply and a message for each invalid one."""
-    bodies = _CALL.findall(text)
+    bodies = CALL.findall(text)
     calls: list[Call] = []
     errors: list[str] = []
     if text.count("<tool_call>") > len(bodies):
@@ -93,13 +104,23 @@ def execute(world, call: Call) -> str:
         if call.name == "write_file":
             world.write_file(args["path"], args["content"])
             return f"wrote {args['path']}"
+        if call.name == "edit_file":
+            if args["old"] == args["new"]:
+                return "error: old and new are the same, so nothing would change"
+            text = world.read_source(args["path"])
+            found = text.count(args["old"]) if args["old"] else 0
+            if found != 1:
+                return f"error: old text appears {found} times in {args['path']}, not once"
+            world.write_file(args["path"], text.replace(args["old"], args["new"]))
+            return f"edited {args['path']}"
         if call.name == "read_file":
             result = world.read_file(args["path"])
         elif call.name == "bash":
             result = world.run(args["command"])
         else:
             result = world.run(TEST_COMMAND)
-    except ValueError as error:  # path outside the workspace
+    # A bad path, a missing file or a folder; UnicodeDecodeError is a ValueError.
+    except (ValueError, SandboxFilesystemError) as error:
         return f"error: {error}"
     return f"exit code {result.exit_code}\n{result.output}"
 
@@ -108,7 +129,7 @@ def execute(world, call: Call) -> str:
 class Episode:
     task: Task
     world: object
-    max_steps: int = 10
+    max_steps: int = MAX_STEPS
     system: str = SYSTEM
     messages: list[dict] = field(default_factory=list)
     turns: int = 0

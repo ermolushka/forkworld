@@ -1,13 +1,22 @@
 """Check the seed packages, the bug injectors, the validator and task generation."""
 
 import ast
+import random
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from forkworld.tasks import load, save
-from forkworld.tasks.generate import HELDOUT, build, load_seed, seed_names, split
+from forkworld.tasks.generate import (
+    BUG_KINDS,
+    HELDOUT,
+    _singles,
+    build,
+    load_seed,
+    seed_names,
+    split,
+)
 from forkworld.tasks.mutate import apply, candidates, overlaps
 from forkworld.tasks.validate import breaks_tests, run_tests
 
@@ -73,6 +82,8 @@ def test_apply_several_bugs():
         apply(text, [bugs[0], bugs[0]])
 
 
+EVERY_KIND = frozenset(bug.kind for bug in candidates(EXAMPLE))
+SEVERAL = {1: 0.6, 2: 0.3, 3: 0.1}  # bugs per task -> share of tasks
 TESTS = "from code_under_test import f\n\ndef test_f():\n    assert f() == 1\n"
 
 
@@ -96,7 +107,7 @@ def test_hanging_tests_time_out():
 @pytest.fixture(scope="module")
 def report():
     with ThreadPoolExecutor(max_workers=4) as pool:
-        return build("inventory", per_package=10, random_seed=0, pool=pool)
+        return build("inventory", 10, 0, pool, kinds=EVERY_KIND, mix=SEVERAL)
 
 
 def test_built_tasks_are_valid(report):
@@ -111,7 +122,24 @@ def test_built_tasks_are_valid(report):
 
 def test_build_is_repeatable(report):
     with ThreadPoolExecutor(max_workers=4) as pool:
-        assert build("inventory", per_package=10, random_seed=0, pool=pool) == report
+        assert build("inventory", 10, 0, pool, kinds=EVERY_KIND, mix=SEVERAL) == report
+
+
+def test_default_tasks_have_one_bug_of_a_chosen_kind():
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        tasks = build("inventory", per_package=8, random_seed=0, pool=pool).tasks
+    assert len(tasks) == 8
+    assert all(len(task.bugs) == 1 and task.bugs[0].kind in BUG_KINDS for task in tasks)
+
+
+def test_a_line_is_reused_only_after_every_line_has_a_task():
+    singles = [bug for bug in candidates(EXAMPLE) if bug.kind in {"off_by_one", "operator"}]
+    lines = {(bug.file, bug.line) for bug in singles}
+    assert 1 < len(lines) < len(singles)
+    first = _singles(singles, len(lines), random.Random(0))
+    assert len({(bug.file, bug.line) for bug in first}) == len(lines)
+    everything = _singles(singles, len(singles) + 5, random.Random(0))
+    assert sorted(everything, key=repr) == sorted(singles, key=repr)
 
 
 def test_split_and_files(report, tmp_path):

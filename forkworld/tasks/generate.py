@@ -1,8 +1,12 @@
 """Build validated tasks from the seed packages and split them by package.
 
 A seed is a folder of correct source files and their tests. A task is a seed with
-one to three injected bugs. Whole packages are held out, so evaluation tasks share
+one or more injected bugs. Whole packages are held out, so evaluation tasks share
 no code with training tasks.
+
+Tasks use the kinds of bug the base model can sometimes fix, one per task. In linear
+rollouts it fixed none of the deleted lines, sabotaged settings or wrong defaults,
+and almost no task with two or three bugs, which leaves nothing to learn from.
 """
 
 import random
@@ -18,8 +22,9 @@ from forkworld.tasks.validate import HASH_SEEDS, breaks_tests, run_tests
 
 SEEDS = Path(__file__).parent / "seeds"
 HELDOUT = frozenset({"bank", "gradebook", "parking", "playlist", "router", "scheduler"})
+BUG_KINDS = frozenset({"broken_import", "off_by_one", "operator", "swapped_args"})
 # Share of each package's tasks with this many bugs.
-BUG_MIX = {1: 0.6, 2: 0.3, 3: 0.1}
+BUG_MIX = {1: 1.0}
 
 
 @dataclass(frozen=True)
@@ -76,6 +81,16 @@ def _spread(singles: list[Bug], count: int, rng: random.Random) -> list[Bug]:
     return chosen
 
 
+def _singles(singles: list[Bug], count: int, rng: random.Random) -> list[Bug]:
+    """Pick up to `count` bugs for one-bug tasks, using each line once before any twice."""
+    chosen: list[Bug] = []
+    rest = singles
+    while len(chosen) < count and rest:
+        chosen += _spread(rest, count - len(chosen), rng)
+        rest = [bug for bug in rest if bug not in chosen]
+    return chosen
+
+
 def _combine(
     seed: Seed, singles: list[Bug], size: int, count: int, rng: random.Random
 ) -> list[list[Bug]]:
@@ -97,24 +112,31 @@ def _combine(
     return found
 
 
-def build(name: str, per_package: int, random_seed: int, pool: ThreadPoolExecutor) -> Report:
+def build(
+    name: str,
+    per_package: int,
+    random_seed: int,
+    pool: ThreadPoolExecutor,
+    kinds: frozenset[str] = BUG_KINDS,
+    mix: dict[int, float] = BUG_MIX,
+) -> Report:
     seed = load_seed(name)
     correct = {**seed.sources, **seed.tests}
     runs = [run_tests(correct, hash_seed) for hash_seed in HASH_SEEDS]
     if not all(run.passed for run in runs):
         raise ValueError(f"{name}: tests fail on the correct source")
 
-    found = candidates(seed.sources)
+    found = [bug for bug in candidates(seed.sources) if bug.kind in kinds]
     keep = pool.map(lambda bug: breaks_tests(buggy_files(seed, [bug])), found)
     singles = [bug for bug, ok in zip(found, keep) if ok]
 
     rng = random.Random(f"{random_seed}:{name}")
     picked: list[list[Bug]] = []
-    for size in sorted(BUG_MIX, reverse=True):
+    for size in sorted(mix, reverse=True):
         if size == 1:
-            picked += [[bug] for bug in _spread(singles, per_package - len(picked), rng)]
+            picked += [[bug] for bug in _singles(singles, per_package - len(picked), rng)]
         else:
-            picked += _combine(seed, singles, size, round(per_package * BUG_MIX[size]), rng)
+            picked += _combine(seed, singles, size, round(per_package * mix[size]), rng)
     picked.sort(key=len)
 
     tasks = [

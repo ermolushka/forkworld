@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from forkworld import tasks as task_files
-from forkworld.tasks.generate import HELDOUT, build, describe, seed_names, split
+from forkworld.tasks.generate import BUG_KINDS, BUG_MIX, HELDOUT, build, describe, seed_names, split
 
 
 def main() -> None:
@@ -41,7 +41,13 @@ def main() -> None:
             print(f"{name:12} {packages[name]}", flush=True)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    summary = {"per_package": args.per_package, "seed": args.seed, "packages": packages}
+    summary = {
+        "per_package": args.per_package,
+        "seed": args.seed,
+        "kinds": sorted(BUG_KINDS),
+        "bug_mix": BUG_MIX,
+        "packages": packages,
+    }
     for part, members in split(tasks).items():
         task_files.save(args.out / f"{part}.jsonl", members)
         summary[part] = describe(members)

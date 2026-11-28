@@ -63,15 +63,23 @@ class Policy:
         self,
         conversations: list[list[dict]],
         tools: list[dict],
+        seeds: list[int],
         max_tokens: int = 1024,
-        seed: int = 0,
         temperature: float = SAMPLING["temperature"],
         top_p: float = SAMPLING["top_p"],
         top_k: int = SAMPLING["top_k"],
     ) -> list[dict]:
-        """One reply per conversation: {text, prompt_tokens, output_tokens, finish}."""
+        """One reply per conversation, each sampled with its own seed.
+
+        A reply is {text, finish, prompt_tokens, output_tokens, prompt_ids, token_ids,
+        logprobs}. `prompt_ids` are the exact tokens the model saw, and `logprobs` has
+        one value per token in `token_ids`, so training does not re-render the chat.
+        A conversation too long to answer gets finish "context_overflow" and no tokens.
+        """
         from vllm import SamplingParams
 
+        if len(seeds) != len(conversations):
+            raise ValueError("need one seed per conversation")
         prompts = [
             self.tokenizer.apply_chat_template(
                 messages, tools=tools, tokenize=False,
@@ -79,26 +87,35 @@ class Policy:
             )  # fmt: skip
             for messages in conversations
         ]
-        lengths = [len(self.tokenizer.encode(p, add_special_tokens=False)) for p in prompts]
-        fits = [i for i, n in enumerate(lengths) if n + max_tokens <= CONTEXT]
+        ids = [self.tokenizer.encode(p, add_special_tokens=False) for p in prompts]
+        fits = [i for i, prompt in enumerate(ids) if len(prompt) + max_tokens <= CONTEXT]
         replies = [
-            {"text": "", "prompt_tokens": n, "output_tokens": 0, "finish": "context_overflow"}
-            for n in lengths
+            {
+                "text": "", "finish": "context_overflow", "prompt_tokens": len(prompt),
+                "output_tokens": 0, "prompt_ids": [], "token_ids": [], "logprobs": [],
+            }  # fmt: skip
+            for prompt in ids
         ]
         params = [
             SamplingParams(
                 temperature=temperature, top_p=top_p, top_k=top_k,
-                max_tokens=max_tokens, seed=seed + i,
+                max_tokens=max_tokens, seed=seeds[i], logprobs=1,
             )  # fmt: skip
             for i in fits
         ]
         if fits:
-            outputs = self.llm.generate([prompts[i] for i in fits], params, use_tqdm=False)
+            inputs = [{"prompt_token_ids": ids[i]} for i in fits]
+            outputs = self.llm.generate(inputs, params, use_tqdm=False)
             for i, output in zip(fits, outputs):
                 completion = output.outputs[0]
+                tokens = list(completion.token_ids)
                 replies[i].update(
                     text=completion.text,
-                    output_tokens=len(completion.token_ids),
                     finish=completion.finish_reason,
+                    output_tokens=len(tokens),
+                    prompt_ids=ids[i],
+                    token_ids=tokens,
+                    # Each step lists the top token and the sampled one.
+                    logprobs=[step[t].logprob for t, step in zip(tokens, completion.logprobs)],
                 )
         return replies
