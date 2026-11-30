@@ -2,7 +2,15 @@ import gzip
 import json
 from dataclasses import asdict
 
-from forkworld.jobs import VARIANTS, costs, read_records, run_variants, write_summary
+from forkworld.jobs import (
+    VARIANTS,
+    costs,
+    read_records,
+    read_tree_records,
+    run_tree_jobs,
+    run_variants,
+    write_summary,
+)
 from forkworld.tasks.smoke import TASKS
 from forkworld.world import Result
 
@@ -84,3 +92,72 @@ def test_summary_reports_state_rates_and_cost(tmp_path):
     assert summary["state"] == "done"
     assert summary["variants"]["default"]["solved"] == 2
     assert summary["estimated_usd"] == costs(tmp_path / "ledger.jsonl") == {"sandbox": 0.5}
+
+
+def test_run_tree_jobs_writes_artifacts_and_resumes(tmp_path):
+    config = {
+        "tasks": 2,
+        "branch_at": [0],
+        "branch_factor": 2,
+        "max_steps": 3,
+        "step_budget": 10,
+        "pool": 4,
+        "seed": 0,
+        "sampling": {"temperature": 1.3},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "tasks.jsonl").write_text("".join(json.dumps(asdict(t)) + "\n" for t in TASKS[:2]))
+
+    calls = []
+
+    def generate(conversations, seeds, tools, temperature):
+        calls.append(len(conversations))
+        return [
+            {
+                "text": SUBMIT,
+                "finish": "stop",
+                "output_tokens": 1,
+                "prompt_ids": [1],
+                "token_ids": [2],
+                "logprobs": [-0.1],
+            }
+            for _ in conversations
+        ]
+
+    class TreeFakeWorld(FakeWorld):
+        def __init__(self, task, files=None):
+            super().__init__(task)
+            self.files = dict(files or task.files)
+
+    snapshots = []
+    deleted = []
+    run_tree_jobs(
+        tmp_path,
+        generate,
+        start=lambda task: TreeFakeWorld(task),
+        snapshot=lambda w, _ttl: snapshots.append(w.files) or f"snap-{len(snapshots)}",
+        fork=lambda _s: TreeFakeWorld(TASKS[0]),
+        grade=lambda _task, _sources: True,
+        remove_snapshot=lambda s: deleted.append(s),
+        log=lambda _: None,
+    )
+    assert len(read_tree_records(tmp_path / "trees.jsonl")) == 2
+    assert len(list((tmp_path / "events").glob("*.jsonl"))) == 2
+    assert (tmp_path / "snapshots.jsonl").exists()
+    (traj_file,) = tmp_path.glob("trajectories-*.jsonl.gz")
+    assert len(gzip.decompress(traj_file.read_bytes()).splitlines()) == 2
+    assert (tmp_path / "summary.json").exists()
+    assert len(deleted) == 2
+
+    # Resume should skip both completed tasks
+    calls.clear()
+    run_tree_jobs(
+        tmp_path,
+        generate,
+        start=lambda task: TreeFakeWorld(task),
+        snapshot=lambda w, _ttl: f"snap-{len(snapshots)}",
+        fork=lambda _s: TreeFakeWorld(TASKS[0]),
+        grade=lambda _task, _sources: True,
+        log=lambda _: None,
+    )
+    assert calls == []

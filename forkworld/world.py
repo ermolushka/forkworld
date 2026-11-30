@@ -4,12 +4,15 @@ Every tool call is a fresh command, and conversation history lives with the call
 so a filesystem snapshot is enough to fork a world.
 """
 
+import io
 import posixpath
 import shlex
+import tarfile
 import time
 from dataclasses import dataclass
 
 import modal
+import modal.experimental
 
 from forkworld.ledger import Ledger
 
@@ -63,6 +66,27 @@ def resolve(path: str) -> str:
     return full
 
 
+def _pack_files(files: dict[str, str]) -> bytes:
+    """Pack relative workspace files into a gzipped tar archive."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for path, content in files.items():
+            rel = posixpath.relpath(resolve(path), WORKSPACE)
+            if rel == ".":
+                raise ValueError(f"cannot write file at workspace root: {path}")
+            data = content.encode("utf-8")
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(data)
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def delete_snapshot(snapshot: modal.Image) -> None:
+    """Delete a Modal snapshot image by its object ID."""
+    modal.experimental.image_delete(snapshot.object_id)
+
+
 class World:
     def __init__(self, sandbox: modal.Sandbox, spec: SandboxSpec, ledger: Ledger | None, started: float):
         self.sandbox = sandbox
@@ -96,11 +120,19 @@ class World:
     ) -> "World":
         world = cls._start(app, IMAGE, spec, ledger)
         try:
-            setup = world.sandbox.exec("mkdir", "-p", WORKSPACE, timeout=60)
+            if files:
+                blob = _pack_files(files)
+                world.sandbox.filesystem.write_bytes(blob, "/tmp/.init.tar.gz")
+                setup = world.sandbox.exec(
+                    "bash",
+                    "-c",
+                    f"mkdir -p {WORKSPACE} && tar -xzf /tmp/.init.tar.gz -C {WORKSPACE} && rm -f /tmp/.init.tar.gz",
+                    timeout=60,
+                )
+            else:
+                setup = world.sandbox.exec("mkdir", "-p", WORKSPACE, timeout=60)
             if setup.wait() != 0:
                 raise RuntimeError("could not create the workspace")
-            for path, content in files.items():
-                world.write_file(path, content)
         except BaseException:
             world.close()
             raise
