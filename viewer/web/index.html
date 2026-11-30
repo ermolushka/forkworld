@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Forkworld — Parallel Universes Tree Viewer</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">⑂</span>
+      <span class="title">Forkworld</span>
+      <span id="mode-badge" class="badge badge-muted">Idle</span>
+    </div>
+    <div class="controls">
+      <label class="control-label">
+        Run
+        <select id="run-select"></select>
+      </label>
+      <label class="btn btn-secondary file-btn">
+        Load .jsonl
+        <input id="offline-file" type="file" accept=".jsonl,.txt" hidden />
+      </label>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="sidebar">
+      <section id="run-summary" class="run-summary">
+        <div class="empty-hint">Select a run or load a .jsonl log.</div>
+      </section>
+      <div class="filter-bar">
+        <button class="pill active" data-filter="all">All</button>
+        <button class="pill" data-filter="mixed">Mixed</button>
+        <button class="pill" data-filter="solved">Solved</button>
+        <button class="pill" data-filter="failed">Failed</button>
+      </div>
+      <div id="tree-list" class="tree-list"></div>
+    </aside>
+
+    <section class="canvas-pane">
+      <div id="tree-header" class="tree-header">
+        <div class="tree-title-row">
+          <span id="tree-title" class="tree-title">No tree selected</span>
+          <span id="tree-badges" class="tree-badges"></span>
+        </div>
+        <div class="tree-stats-row">
+          <span id="tree-stats" class="tree-stats"></span>
+          <div class="canvas-actions">
+            <button id="jump-divergence" class="btn btn-amber btn-sm" hidden>Jump to divergence</button>
+            <button id="zoom-out" class="btn btn-ghost btn-sm" title="Zoom out">−</button>
+            <button id="zoom-fit" class="btn btn-ghost btn-sm" title="Fit tree">Fit</button>
+            <button id="zoom-in" class="btn btn-ghost btn-sm" title="Zoom in">+</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="svg-wrap" class="svg-wrap">
+        <svg id="tree-svg" xmlns="http://www.w3.org/2000/svg">
+          <g id="tree-viewport">
+            <g id="edges-layer"></g>
+            <g id="nodes-layer"></g>
+          </g>
+        </svg>
+        <div class="legend">
+          <span><i class="dot dot-running"></i> running</span>
+          <span><i class="dot dot-success"></i> solved</span>
+          <span><i class="dot dot-mixed"></i> mixed</span>
+          <span><i class="dot dot-failed"></i> failed</span>
+          <span><i class="dot dot-diff"></i> edited file</span>
+        </div>
+      </div>
+
+      <div class="replay-bar">
+        <button id="play-btn" class="btn btn-primary btn-sm">Play</button>
+        <button id="step-back" class="btn btn-ghost btn-sm" title="Step back">◀</button>
+        <button id="step-fwd" class="btn btn-ghost btn-sm" title="Step forward">▶</button>
+        <select id="speed-select" class="speed-select" title="Replay speed">
+          <option value="1">1x</option>
+          <option value="2">2x</option>
+          <option value="5" selected>5x</option>
+          <option value="10">10x</option>
+        </select>
+        <input id="scrubber" type="range" min="0" max="0" value="0" />
+        <span id="replay-info" class="replay-info">0 / 0</span>
+        <button id="live-btn" class="btn btn-secondary btn-sm" hidden>Live SSE</button>
+      </div>
+    </section>
+
+    <aside class="inspector">
+      <div id="node-header" class="node-header">
+        <div class="empty-hint">Click a node in the tree to inspect it.</div>
+      </div>
+      <div class="tabs">
+        <button class="tab active" data-tab="action">Action &amp; Output</button>
+        <button class="tab" data-tab="diffs">Diffs</button>
+        <button class="tab" data-tab="divergence">Divergence</button>
+      </div>
+      <div id="tab-action" class="tab-panel active"></div>
+      <div id="tab-diffs" class="tab-panel"></div>
+      <div id="tab-divergence" class="tab-panel"></div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
