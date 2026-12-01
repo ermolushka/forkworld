@@ -6,7 +6,7 @@ import pytest
 from forkworld.tasks.smoke import TASKS
 from forkworld.train.advantages import advantage_stats, linear_advantages, tree_advantages
 from forkworld.train.config import TrainConfig, preset_config
-from forkworld.train.grpo import extract_completion
+from forkworld.train.grpo import extract_completion, pack_generation_batches
 from forkworld.train.loop import run_training_loop, sample_task_batch
 from forkworld.world import Result
 
@@ -193,6 +193,20 @@ def test_extract_completion():
     assert extract_completion([10, 11, 2, 99, 99], eos_token_id=2, pad_token_id=0) == ([10, 11, 2], "stop")
     assert extract_completion([10, 11, 2, 2], eos_token_id=2, pad_token_id=2) == ([10, 11, 2], "stop")
     assert extract_completion([10, 11, 0, 0], eos_token_id=2, pad_token_id=0) == ([10, 11], "length")
+
+
+def test_pack_generation_batches():
+    lengths = [500, 100, 6000, 150, 200, 30_000]
+    batches = pack_generation_batches(
+        [0, 1, 2, 3, 4, 5],
+        lengths,
+        max_new=512,
+        max_batch=3,
+        max_tokens=10_000,
+    )
+    # Sorted by length: [1(100), 3(150), 4(200), 0(500), 2(6000), 5(30000)]
+    assert batches == [[1, 3, 4], [0], [2], [5]]
+    assert pack_generation_batches([], lengths, max_new=512) == []
 
 
 def test_sample_task_batch_covers_epoch_deterministically():

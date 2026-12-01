@@ -29,6 +29,30 @@ def extract_completion(
     return cleaned, "length"
 
 
+def pack_generation_batches(
+    indices: list[int],
+    lengths: list[int],
+    max_new: int,
+    max_batch: int = 12,
+    max_tokens: int = 24_000,
+) -> list[list[int]]:
+    """Group prompt indices by length into padded-token-bounded generation batches."""
+    if not indices:
+        return []
+    ordered = sorted(indices, key=lambda idx: lengths[idx])
+    batches: list[list[int]] = []
+    current: list[int] = []
+    for idx in ordered:
+        projected_len = lengths[idx] + max_new
+        if current and (len(current) >= max_batch or (len(current) + 1) * projected_len > max_tokens):
+            batches.append(current)
+            current = []
+        current.append(idx)
+    if current:
+        batches.append(current)
+    return batches
+
+
 class LocalPolicyTrainer:
     """Alternates batched generation and clipped-GRPO LoRA updates on one GPU."""
 
@@ -128,11 +152,10 @@ class LocalPolicyTrainer:
 
         pad_id = self.tokenizer.pad_token_id
         eos_id = self.tokenizer.eos_token_id
-        micro_batch = 24
+        batches = pack_generation_batches(fits, [len(x) for x in ids], max_new)
 
         with torch.no_grad():
-            for offset in range(0, len(fits), micro_batch):
-                chunk_idx = fits[offset : offset + micro_batch]
+            for chunk_idx in batches:
                 chunk_ids = [ids[i] for i in chunk_idx]
                 max_len = max(len(x) for x in chunk_ids)
                 input_rows = [[pad_id] * (max_len - len(x)) + x for x in chunk_ids]
@@ -152,10 +175,12 @@ class LocalPolicyTrainer:
                     top_k=k_val,
                     pad_token_id=pad_id,
                     eos_token_id=eos_id,
+                    logits_to_keep=1,
                     output_scores=False,
                     return_dict_in_generate=True,
                 )
                 sequences = out.sequences[:, max_len:].tolist()
+                del out, input_ids, attention_mask
                 for i, gen_ids in zip(chunk_idx, sequences):
                     token_ids, finish = extract_completion(gen_ids, eos_id, pad_id)
                     text_ids = (
@@ -172,6 +197,7 @@ class LocalPolicyTrainer:
                         token_ids=token_ids,
                         logprobs=[],
                     )
+        torch.cuda.empty_cache()
 
         return replies
 

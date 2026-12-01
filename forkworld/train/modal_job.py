@@ -41,7 +41,13 @@ image = (
         "safetensors>=0.4",
         "modal==1.6.4",
     )
-    .env({"HF_HOME": "/cache/huggingface", "TOKENIZERS_PARALLELISM": "false"})
+    .env(
+        {
+            "HF_HOME": "/cache/huggingface",
+            "TOKENIZERS_PARALLELISM": "false",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        }
+    )
     .add_local_python_source("forkworld")
 )
 
