@@ -18,6 +18,26 @@
     diffCache: new Map(),
     view: { x: 24, y: 24, scale: 1 },
     showRawAction: false,
+    capabilities: { live_enabled: false, daily_limit: 0, remaining_today: 0 },
+    curves: [],
+    activeCurveId: null,
+    curvePoints: [],
+    curveCollapse: null,
+    curveStream: null,
+    curveStatus: "",
+    whatifs: [],
+    whatifEventsByFork: new Map(),
+    enabledWhatifs: new Set(),
+    whatifStreams: new Map(),
+    whatifMode: "hint",
+    whatifStatus: "",
+    password: (() => {
+      try {
+        return sessionStorage.getItem("forkworld_demo_password") || "";
+      } catch {
+        return "";
+      }
+    })(),
   };
 
   const $ = (id) => document.getElementById(id);
@@ -46,15 +66,24 @@
     return res.json();
   }
 
-  function buildTreeState(events, limit) {
+  function activeWhatifEvents() {
+    if (state.offlineMode || state.cursor < state.events.length) return [];
+    const out = [];
+    for (const fid of state.enabledWhatifs) {
+      const evs = state.whatifEventsByFork.get(fid);
+      if (evs) out.push(...evs);
+    }
+    return out;
+  }
+
+  function buildTreeState(events, limit, extraEvents = []) {
     const nodes = new Map();
     const children = new Map();
     let startEv = null;
     let doneEv = null;
     const count = Math.min(limit, events.length);
 
-    for (let i = 0; i < count; i++) {
-      const ev = events[i];
+    function applyEvent(ev) {
       if (ev.type === "tree_start") {
         startEv = ev;
       } else if (ev.type === "node") {
@@ -63,7 +92,9 @@
         if (!children.has(ev.node_id)) children.set(ev.node_id, []);
         if (ev.parent_id != null) {
           if (!children.has(ev.parent_id)) children.set(ev.parent_id, []);
-          children.get(ev.parent_id).push(ev.node_id);
+          if (!children.get(ev.parent_id).includes(ev.node_id)) {
+            children.get(ev.parent_id).push(ev.node_id);
+          }
         }
       } else if (ev.type === "node_update") {
         const node = nodes.get(ev.node_id);
@@ -79,7 +110,9 @@
       }
     }
 
-    // Compute values V(n) and sibling advantages A(n)
+    for (let i = 0; i < count; i++) applyEvent(events[i]);
+
+    // Compute values V(n) and sibling advantages A(n) on the base tree first
     const values = new Map();
     const advantages = new Map();
     if (doneEv && doneEv.values) {
@@ -128,6 +161,29 @@
       const kvals = kids.map((k) => values.get(k)).filter((v) => v != null);
       if (kvals.length >= 2 && Math.min(...kvals) < Math.max(...kvals)) {
         mixedParents.push(nid);
+      }
+    }
+
+    // Merge what-if events without overwriting base tree values/advantages
+    if (extraEvents.length) {
+      for (const ev of extraEvents) applyEvent(ev);
+      function calcWhatIfVal(nid) {
+        const node = nodes.get(nid);
+        if (!node || !node.whatif_id) return values.get(nid) ?? null;
+        const kids = (children.get(nid) || []).filter((k) => nodes.get(k)?.whatif_id);
+        if (!kids.length) {
+          const r = node.reward;
+          const v = r != null ? Number(r) : null;
+          values.set(nid, v);
+          return v;
+        }
+        const vals = kids.map(calcWhatIfVal).filter((v) => v != null);
+        const v = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+        values.set(nid, v);
+        return v;
+      }
+      for (const [nid, n] of nodes) {
+        if (n.whatif_id) calcWhatIfVal(nid);
       }
     }
 
@@ -223,10 +279,14 @@
   function renderTree(shouldFit = false) {
     const { nodes, children, values, advantages, mixedParents, startEv, doneEv } = buildTreeState(
       state.events,
-      state.cursor
+      state.cursor,
+      activeWhatifEvents()
     );
     const pos = layoutTree(nodes, children);
     const mixedSet = new Set(mixedParents);
+    const collapseIds = new Set(
+      [state.curveCollapse?.from_node_id, state.curveCollapse?.to_node_id].filter(Boolean)
+    );
 
     const edgesLayer = $("edges-layer");
     const nodesLayer = $("nodes-layer");
@@ -251,7 +311,8 @@
       path.setAttribute("d", `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`);
       const val = values.get(nid);
       let edgeCls = "edge";
-      if (val === 1 || node.status === "success") edgeCls += " edge-win";
+      if (node.whatif_id) edgeCls += " edge-whatif";
+      else if (val === 1 || node.status === "success") edgeCls += " edge-win";
       else if (val != null && val > 0 && val < 1) edgeCls += " edge-mixed";
       path.setAttribute("class", edgeCls);
       edgesLayer.appendChild(path);
@@ -262,6 +323,7 @@
       if (!p) continue;
       const val = values.get(nid);
       const isMixed = mixedSet.has(nid);
+      const isCollapse = collapseIds.has(nid);
       const colors = nodeColors(node, val, isMixed);
 
       const g = document.createElementNS(NS, "g");
@@ -274,7 +336,16 @@
         selectNode(nid);
       });
 
-      if (isMixed) {
+      if (isCollapse) {
+        const ch = document.createElementNS(NS, "rect");
+        ch.setAttribute("x", -6);
+        ch.setAttribute("y", -6);
+        ch.setAttribute("width", W + 12);
+        ch.setAttribute("height", H + 12);
+        ch.setAttribute("rx", 11);
+        ch.setAttribute("class", "collapse-halo");
+        g.appendChild(ch);
+      } else if (isMixed) {
         const halo = document.createElementNS(NS, "rect");
         halo.setAttribute("x", -4);
         halo.setAttribute("y", -4);
@@ -289,7 +360,7 @@
       rect.setAttribute("width", W);
       rect.setAttribute("height", H);
       rect.setAttribute("fill", colors.fill);
-      rect.setAttribute("stroke", colors.stroke);
+      rect.setAttribute("stroke", node.whatif_id && node.status === "running" ? "#bc8cff" : colors.stroke);
       rect.setAttribute("class", "node-rect");
       g.appendChild(rect);
 
@@ -297,7 +368,8 @@
       label.setAttribute("x", 8);
       label.setAttribute("y", 15);
       label.setAttribute("class", "node-label");
-      label.textContent = `${nid} · ${actionBadge(node)}`;
+      const shortId = node.whatif_id ? nid.replace(`${node.whatif_id}_`, "wi:") : nid;
+      label.textContent = `${shortId} · ${actionBadge(node)}`;
       g.appendChild(label);
 
       const sub = document.createElementNS(NS, "text");
@@ -315,7 +387,14 @@
         dot.setAttribute("cx", W - 9);
         dot.setAttribute("cy", 9);
         dot.setAttribute("r", 3.5);
-        dot.setAttribute("fill", "#a371f7");
+        dot.setAttribute("fill", node.whatif_id ? "#bc8cff" : "#a371f7");
+        g.appendChild(dot);
+      } else if (node.whatif_id) {
+        const dot = document.createElementNS(NS, "circle");
+        dot.setAttribute("cx", W - 9);
+        dot.setAttribute("cy", 9);
+        dot.setAttribute("r", 3.5);
+        dot.setAttribute("fill", "#bc8cff");
         g.appendChild(dot);
       }
 
@@ -366,6 +445,8 @@
 
     if (shouldFit) fitTree(pos);
     renderDivergenceTab(nodes, children, values, advantages, mixedParents);
+    renderCurveTab(nodes, children);
+    renderWhatIfTab(nodes);
     if (state.selectedNodeId && nodes.has(state.selectedNodeId)) {
       renderInspector(nodes, children, values, advantages);
     } else if (nodes.has("n0") && !state.selectedNodeId) {
@@ -388,7 +469,11 @@
 
   async function selectNode(nid) {
     state.selectedNodeId = nid;
-    const { nodes, children, values, advantages } = buildTreeState(state.events, state.cursor);
+    const { nodes, children, values, advantages } = buildTreeState(
+      state.events,
+      state.cursor,
+      activeWhatifEvents()
+    );
     for (const g of $("nodes-layer").querySelectorAll(".node-group")) {
       g.classList.remove("node-selected");
     }
@@ -590,6 +675,485 @@
     }
   }
 
+  function savePassword(val) {
+    state.password = val;
+    try {
+      sessionStorage.setItem("forkworld_demo_password", val);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function renderCurveChartHtml(points, collapse) {
+    if (!points.length) {
+      return `<div class="empty-hint">No curve points yet.</div>`;
+    }
+    const W = 360;
+    const H = 200;
+    const padL = 36;
+    const padR = 14;
+    const padT = 14;
+    const padB = 28;
+    const cw = W - padL - padR;
+    const ch = H - padT - padB;
+    const maxD = Math.max(1, ...points.map((p) => p.depth));
+    const sx = (d) => padL + (d / maxD) * cw;
+    const sy = (r) => padT + (1 - r) * ch;
+
+    let collapseRect = "";
+    if (collapse && collapse.from_depth != null && collapse.to_depth != null) {
+      const x1 = sx(collapse.from_depth);
+      const x2 = sx(collapse.to_depth);
+      collapseRect = `<rect class="curve-collapse-zone" x="${Math.min(x1, x2)}" y="${padT}" width="${Math.max(2, Math.abs(x2 - x1))}" height="${ch}" />`;
+    }
+
+    const gridLines = [0, 0.25, 0.5, 0.75, 1]
+      .map((r) => {
+        const y = sy(r);
+        return `<line class="curve-grid" x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" />
+                <text class="curve-label" x="${padL - 4}" y="${y + 3}" text-anchor="end">${Math.round(r * 100)}%</text>`;
+      })
+      .join("");
+
+    const sorted = [...points].sort((a, b) => a.depth - b.depth);
+    const poly = sorted.map((p) => `${sx(p.depth)},${sy(p.rate)}`).join(" ");
+    const ciBars = sorted
+      .map((p) => {
+        const x = sx(p.depth);
+        const y1 = sy(p.ci_high ?? p.rate);
+        const y2 = sy(p.ci_low ?? p.rate);
+        return `<line class="curve-ci" x1="${x}" y1="${y1}" x2="${x}" y2="${y2}" />`;
+      })
+      .join("");
+
+    const ptsSvg = sorted
+      .map((p) => {
+        const x = sx(p.depth);
+        const y = sy(p.rate);
+        const title = `step ${p.depth} (${p.node_id || ""}): ${p.solved}/${p.total} (${Math.round(p.rate * 100)}%)`;
+        return `<circle class="curve-point" cx="${x}" cy="${y}" r="4.5" data-node="${esc(p.node_id || "")}">
+                  <title>${esc(title)}</title>
+                </circle>
+                <text class="curve-label" x="${x}" y="${H - 8}" text-anchor="middle">${p.depth}</text>`;
+      })
+      .join("");
+
+    return `
+      <svg class="curve-svg" viewBox="0 0 ${W} ${H}">
+        ${gridLines}
+        ${collapseRect}
+        <line class="curve-axis" x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" />
+        <line class="curve-axis" x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" />
+        ${sorted.length >= 2 ? `<polyline class="curve-line" points="${poly}" />` : ""}
+        ${ciBars}
+        ${ptsSvg}
+      </svg>`;
+  }
+
+  function connectCurveStream(runId, treeId, curveId, fromIndex = 0) {
+    if (state.curveStream) {
+      state.curveStream.close();
+      state.curveStream = null;
+    }
+    const url = `/api/runs/${encodeURIComponent(runId)}/trees/${encodeURIComponent(treeId)}/curves/${encodeURIComponent(curveId)}/stream?from_index=${fromIndex}`;
+    const es = new EventSource(url);
+    state.curveStream = es;
+    state.curveStatus = "Running success curve on Modal…";
+
+    const upsertPoint = (pt) => {
+      const idx = state.curvePoints.findIndex((p) => p.depth === pt.depth);
+      if (idx >= 0) state.curvePoints[idx] = pt;
+      else state.curvePoints.push(pt);
+      state.curvePoints.sort((a, b) => a.depth - b.depth);
+    };
+
+    es.addEventListener("curve_point", (e) => {
+      upsertPoint(JSON.parse(e.data));
+      renderTree(false);
+    });
+    es.addEventListener("curve_done", (e) => {
+      const ev = JSON.parse(e.data);
+      state.curvePoints = ev.points || state.curvePoints;
+      state.curveCollapse = ev.collapse || null;
+      state.curveStatus = "Curve complete.";
+      es.close();
+      state.curveStream = null;
+      refreshCurves(runId, treeId);
+      renderTree(false);
+    });
+    es.addEventListener("curve_error", (e) => {
+      const ev = JSON.parse(e.data);
+      state.curveStatus = `Error: ${ev.error || "curve failed"}`;
+      es.close();
+      state.curveStream = null;
+      renderTree(false);
+    });
+    es.addEventListener("stream_end", () => {
+      es.close();
+      state.curveStream = null;
+    });
+  }
+
+  async function refreshCurves(runId, treeId) {
+    try {
+      const data = await fetchJson(
+        `/api/runs/${encodeURIComponent(runId)}/trees/${encodeURIComponent(treeId)}/curves`
+      );
+      state.curves = data.curves || [];
+      if (state.curves.length && !state.activeCurveId) {
+        const first = state.curves[0];
+        state.activeCurveId = first.curve_id;
+        state.curvePoints = first.points || [];
+        state.curveCollapse = first.collapse || null;
+        if (first.status === "running") {
+          connectCurveStream(runId, treeId, first.curve_id, 0);
+        }
+      }
+      renderTree(false);
+    } catch {
+      // ignore
+    }
+  }
+
+  function renderCurveTab(nodes, children) {
+    const el = $("tab-curve");
+    if (!el) return;
+    if (state.offlineMode) {
+      el.innerHTML = `<div class="empty-hint">Success curves require server mode.</div>`;
+      return;
+    }
+
+    const leaves = [];
+    for (const [nid, kids] of children) {
+      const node = nodes.get(nid);
+      if (!node || node.whatif_id) continue;
+      if (!kids.some((k) => !nodes.get(k)?.whatif_id)) leaves.push(node);
+    }
+    const defaultLeaf =
+      (state.selectedNodeId && leaves.some((l) => l.node_id === state.selectedNodeId) && state.selectedNodeId) ||
+      leaves.find((l) => l.status === "failed")?.node_id ||
+      leaves[0]?.node_id ||
+      "";
+
+    const collapseBanner = state.curveCollapse
+      ? `<div class="curve-collapse-banner">
+           <strong>Collapse detected:</strong> step ${state.curveCollapse.from_depth} (${esc(state.curveCollapse.from_node_id || "—")}: ${pct(state.curveCollapse.from_rate)})
+           → step ${state.curveCollapse.to_depth} (${esc(state.curveCollapse.to_node_id || "—")}: ${pct(state.curveCollapse.to_rate)})
+           (−${pct(state.curveCollapse.drop)})
+         </div>`
+      : "";
+
+    const curvePicker = state.curves.length
+      ? `<div class="form-field">
+           <label>Saved Curves</label>
+           <select id="curve-select">
+             ${state.curves
+               .map(
+                 (c) =>
+                   `<option value="${esc(c.curve_id)}" ${c.curve_id === state.activeCurveId ? "selected" : ""}>${esc(c.leaf_id || c.curve_id)} (${esc(c.status)})</option>`
+               )
+               .join("")}
+           </select>
+         </div>`
+      : "";
+
+    const cap = state.capabilities;
+    const disabledAttr = cap.live_enabled ? "" : "disabled";
+    const quotaText = cap.live_enabled
+      ? `Remaining today: ${cap.remaining_today}/${cap.daily_limit}`
+      : "Live GPU runner not configured on this server.";
+
+    el.innerHTML = `
+      ${curvePicker}
+      ${collapseBanner}
+      <div class="card">
+        <div class="card-title"><span>Success Probability p(step)</span></div>
+        ${renderCurveChartHtml(state.curvePoints, state.curveCollapse)}
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Run Success Curve</span></div>
+        <div class="form-field">
+          <label>Target Leaf</label>
+          <select id="curve-leaf">
+            ${leaves
+              .map(
+                (l) =>
+                  `<option value="${esc(l.node_id)}" ${l.node_id === defaultLeaf ? "selected" : ""}>${esc(l.node_id)} (d=${l.depth}, ${esc(l.status || "unknown")})</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+        <div class="form-grid">
+          <div class="form-field"><label>Rollouts/step</label><input id="curve-rollouts" type="number" min="1" max="8" value="4" /></div>
+          <div class="form-field"><label>Anchors</label><input id="curve-anchors" type="number" min="2" max="8" value="4" /></div>
+        </div>
+        <div class="form-grid">
+          <div class="form-field"><label>Bisect rounds</label><input id="curve-bisect" type="number" min="0" max="5" value="2" /></div>
+          <div class="form-field"><label>Demo Password</label><input id="curve-password" type="password" value="${esc(state.password)}" placeholder="Password" /></div>
+        </div>
+        <div class="form-row">
+          <span class="status-msg">${esc(quotaText)}</span>
+          <button id="run-curve-btn" class="btn btn-primary btn-sm" ${disabledAttr}>Run Curve</button>
+        </div>
+        ${state.curveStatus ? `<div class="status-msg">${esc(state.curveStatus)}</div>` : ""}
+      </div>
+    `;
+
+    for (const ptEl of el.querySelectorAll(".curve-point")) {
+      ptEl.addEventListener("click", () => {
+        if (ptEl.dataset.node) selectNode(ptEl.dataset.node);
+      });
+    }
+    const sel = $("curve-select");
+    if (sel) {
+      sel.onchange = () => {
+        const c = state.curves.find((x) => x.curve_id === sel.value);
+        if (c) {
+          state.activeCurveId = c.curve_id;
+          state.curvePoints = c.points || [];
+          state.curveCollapse = c.collapse || null;
+          renderTree(false);
+        }
+      };
+    }
+    const pwdInput = $("curve-password");
+    if (pwdInput) pwdInput.oninput = () => savePassword(pwdInput.value);
+
+    const runBtn = $("run-curve-btn");
+    if (runBtn) {
+      runBtn.onclick = async () => {
+        const leafId = $("curve-leaf")?.value;
+        if (!leafId) return;
+        savePassword($("curve-password")?.value || "");
+        state.curveStatus = "Submitting curve job…";
+        renderCurveTab(nodes, children);
+        try {
+          const res = await fetch(
+            `/api/runs/${encodeURIComponent(state.currentRun)}/trees/${encodeURIComponent(state.currentTreeId)}/curve`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Forkworld-Password": state.password,
+              },
+              body: JSON.stringify({
+                leaf_id: leafId,
+                rollouts_per_step: Number($("curve-rollouts")?.value || 4),
+                anchors: Number($("curve-anchors")?.value || 4),
+                bisect_rounds: Number($("curve-bisect")?.value || 2),
+              }),
+            }
+          );
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || `${res.status}`);
+          state.capabilities.remaining_today = data.remaining_today;
+          state.activeCurveId = data.curve_id;
+          state.curvePoints = [];
+          state.curveCollapse = null;
+          connectCurveStream(state.currentRun, state.currentTreeId, data.curve_id, 0);
+          renderCurveTab(nodes, children);
+        } catch (err) {
+          state.curveStatus = `Error: ${err.message}`;
+          renderCurveTab(nodes, children);
+        }
+      };
+    }
+  }
+
+  function connectWhatIfStream(runId, treeId, forkId, fromIndex = 0) {
+    if (state.whatifStreams.has(forkId)) {
+      state.whatifStreams.get(forkId).close();
+    }
+    const url = `/api/runs/${encodeURIComponent(runId)}/trees/${encodeURIComponent(treeId)}/whatif/${encodeURIComponent(forkId)}/stream?from_index=${fromIndex}`;
+    const es = new EventSource(url);
+    state.whatifStreams.set(forkId, es);
+    state.enabledWhatifs.add(forkId);
+    state.whatifStatus = `Fork ${forkId} running…`;
+
+    const pushEv = (ev) => {
+      const arr = state.whatifEventsByFork.get(forkId) || [];
+      arr.push(ev);
+      state.whatifEventsByFork.set(forkId, arr);
+    };
+
+    es.addEventListener("node", (e) => {
+      pushEv(JSON.parse(e.data));
+      renderTree(false);
+    });
+    es.addEventListener("node_update", (e) => {
+      pushEv(JSON.parse(e.data));
+      renderTree(false);
+    });
+    es.addEventListener("whatif_done", (e) => {
+      const ev = JSON.parse(e.data);
+      state.whatifStatus = `Done: ${ev.leaves_solved}/${ev.leaves_scored} solved.`;
+      es.close();
+      state.whatifStreams.delete(forkId);
+      refreshWhatIfs(runId, treeId);
+    });
+    es.addEventListener("whatif_error", (e) => {
+      const ev = JSON.parse(e.data);
+      state.whatifStatus = `Error: ${ev.error || "whatif failed"}`;
+      es.close();
+      state.whatifStreams.delete(forkId);
+      renderTree(false);
+    });
+    es.addEventListener("stream_end", () => {
+      es.close();
+      state.whatifStreams.delete(forkId);
+    });
+  }
+
+  async function refreshWhatIfs(runId, treeId) {
+    try {
+      const data = await fetchJson(
+        `/api/runs/${encodeURIComponent(runId)}/trees/${encodeURIComponent(treeId)}/whatifs`
+      );
+      state.whatifs = data.whatifs || [];
+      for (const wi of state.whatifs) {
+        if (!state.whatifEventsByFork.has(wi.fork_id)) {
+          const evData = await fetchJson(
+            `/api/runs/${encodeURIComponent(runId)}/trees/${encodeURIComponent(treeId)}/whatif/${encodeURIComponent(wi.fork_id)}/events`
+          );
+          state.whatifEventsByFork.set(wi.fork_id, evData.events || []);
+          state.enabledWhatifs.add(wi.fork_id);
+          if (!evData.done) {
+            connectWhatIfStream(runId, treeId, wi.fork_id, (evData.events || []).length);
+          }
+        }
+      }
+      renderTree(false);
+    } catch {
+      // ignore
+    }
+  }
+
+  function renderWhatIfTab(nodes) {
+    const el = $("tab-whatif");
+    if (!el) return;
+    if (state.offlineMode) {
+      el.innerHTML = `<div class="empty-hint">What-if forks require server mode.</div>`;
+      return;
+    }
+
+    const selNode = nodes.get(state.selectedNodeId);
+    const defaultAction = selNode?.action || "";
+    const cap = state.capabilities;
+    const disabledAttr = cap.live_enabled && selNode ? "" : "disabled";
+    const quotaText = cap.live_enabled
+      ? `Remaining today: ${cap.remaining_today}/${cap.daily_limit}`
+      : "Live GPU runner not configured on this server.";
+
+    const listHtml = state.whatifs.length
+      ? state.whatifs
+          .map((w) => {
+            const checked = state.enabledWhatifs.has(w.fork_id) ? "checked" : "";
+            const badge =
+              w.status === "running"
+                ? `<span class="badge badge-cyan">running</span>`
+                : w.any_solved
+                ? `<span class="badge badge-green">${w.leaves_solved}/${w.leaves_scored}</span>`
+                : `<span class="badge badge-red">${w.leaves_solved}/${w.leaves_scored}</span>`;
+            return `
+              <div class="whatif-item">
+                <label>
+                  <input type="checkbox" class="wi-toggle" data-fork="${esc(w.fork_id)}" ${checked} />
+                  <span><strong>${esc(w.fork_id)}</strong> (${esc(w.mode)} @ ${esc(w.fork_from_node_id || "—")})</span>
+                </label>
+                ${badge}
+              </div>`;
+          })
+          .join("")
+      : `<div class="empty-hint">No what-if forks for this tree yet.</div>`;
+
+    el.innerHTML = `
+      <div class="card">
+        <div class="card-title"><span>Fork from ${esc(state.selectedNodeId || "—")}</span></div>
+        <div class="mode-toggle">
+          <button id="wi-mode-hint" class="btn btn-sm ${state.whatifMode === "hint" ? "active" : ""}">Add Hint</button>
+          <button id="wi-mode-edit" class="btn btn-sm ${state.whatifMode === "edit_action" ? "active" : ""}">Override Action</button>
+        </div>
+        ${
+          state.whatifMode === "hint"
+            ? `<div class="form-field"><label>Hint (appended at ${esc(state.selectedNodeId || "node")})</label><textarea id="wi-hint" placeholder="e.g. Check the off-by-one condition in calculate_total()"></textarea></div>`
+            : `<div class="form-field"><label>Replacement Action (forks from parent ${esc(selNode?.parent_id || state.selectedNodeId || "—")})</label><textarea id="wi-action">${esc(defaultAction)}</textarea></div>`
+        }
+        <div class="form-grid">
+          <div class="form-field"><label>Samples</label><input id="wi-samples" type="number" min="1" max="4" value="2" /></div>
+          <div class="form-field"><label>Demo Password</label><input id="wi-password" type="password" value="${esc(state.password)}" placeholder="Password" /></div>
+        </div>
+        <div class="form-row">
+          <span class="status-msg">${esc(quotaText)}</span>
+          <button id="run-whatif-btn" class="btn btn-primary btn-sm" ${disabledAttr}>Fork &amp; Run</button>
+        </div>
+        ${state.whatifStatus ? `<div class="status-msg">${esc(state.whatifStatus)}</div>` : ""}
+      </div>
+      <div class="card">
+        <div class="card-title"><span>What-if Branches</span></div>
+        ${listHtml}
+      </div>
+    `;
+
+    $("wi-mode-hint").onclick = () => {
+      state.whatifMode = "hint";
+      renderWhatIfTab(nodes);
+    };
+    $("wi-mode-edit").onclick = () => {
+      state.whatifMode = "edit_action";
+      renderWhatIfTab(nodes);
+    };
+    const pwdInput = $("wi-password");
+    if (pwdInput) pwdInput.oninput = () => savePassword(pwdInput.value);
+
+    for (const cb of el.querySelectorAll(".wi-toggle")) {
+      cb.onchange = () => {
+        if (cb.checked) state.enabledWhatifs.add(cb.dataset.fork);
+        else state.enabledWhatifs.delete(cb.dataset.fork);
+        renderTree(false);
+      };
+    }
+
+    const runBtn = $("run-whatif-btn");
+    if (runBtn) {
+      runBtn.onclick = async () => {
+        if (!state.selectedNodeId) return;
+        savePassword($("wi-password")?.value || "");
+        state.whatifStatus = "Submitting what-if fork…";
+        const hint = $("wi-hint")?.value || "";
+        const action = $("wi-action")?.value || "";
+        const samples = Number($("wi-samples")?.value || 2);
+        renderWhatIfTab(nodes);
+        try {
+          const res = await fetch(
+            `/api/runs/${encodeURIComponent(state.currentRun)}/trees/${encodeURIComponent(state.currentTreeId)}/whatif`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Forkworld-Password": state.password,
+              },
+              body: JSON.stringify({
+                node_id: state.selectedNodeId,
+                mode: state.whatifMode,
+                hint,
+                action,
+                samples,
+              }),
+            }
+          );
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || `${res.status}`);
+          state.capabilities.remaining_today = data.remaining_today;
+          connectWhatIfStream(state.currentRun, state.currentTreeId, data.fork_id, 0);
+          refreshWhatIfs(state.currentRun, state.currentTreeId);
+        } catch (err) {
+          state.whatifStatus = `Error: ${err.message}`;
+          renderWhatIfTab(nodes);
+        }
+      };
+    }
+  }
+
   function activateTab(name) {
     for (const b of document.querySelectorAll(".tab")) {
       b.classList.toggle("active", b.dataset.tab === name);
@@ -629,6 +1193,14 @@
       state.eventSource.close();
       state.eventSource = null;
     }
+    if (state.curveStream) {
+      state.curveStream.close();
+      state.curveStream = null;
+    }
+    for (const es of state.whatifStreams.values()) {
+      es.close();
+    }
+    state.whatifStreams.clear();
   }
 
   function connectStream(runId, treeId, fromIndex) {
@@ -725,6 +1297,15 @@
     state.currentTreeId = treeId;
     state.selectedNodeId = null;
     state.diffCache.clear();
+    state.curves = [];
+    state.activeCurveId = null;
+    state.curvePoints = [];
+    state.curveCollapse = null;
+    state.curveStatus = "";
+    state.whatifs = [];
+    state.whatifEventsByFork.clear();
+    state.enabledWhatifs.clear();
+    state.whatifStatus = "";
     closeStream();
     stopReplay();
     renderTreeList();
@@ -740,6 +1321,8 @@
     $("live-btn").onclick = () => connectStream(state.currentRun, treeId, state.events.length);
 
     renderTree(true);
+    refreshCurves(state.currentRun, treeId);
+    refreshWhatIfs(state.currentRun, treeId);
     if (!state.treeDone) {
       connectStream(state.currentRun, treeId, state.events.length);
     }
@@ -852,13 +1435,18 @@
       applyTransform();
     });
     $("zoom-fit").addEventListener("click", () => {
-      const { nodes, children } = buildTreeState(state.events, state.cursor);
+      const { nodes, children } = buildTreeState(state.events, state.cursor, activeWhatifEvents());
       fitTree(layoutTree(nodes, children));
     });
   }
 
   async function init() {
     wireEvents();
+    try {
+      state.capabilities = await fetchJson("/api/capabilities");
+    } catch {
+      // offline or older server
+    }
     try {
       const data = await fetchJson("/api/runs");
       state.runs = data.runs || [];

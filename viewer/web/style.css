@@ -279,3 +279,60 @@ pre.mono {
 .div-children { display: grid; grid-template-columns: 1fr; gap: 6px; margin-top: 6px; }
 .div-child { background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; }
 .empty-hint { color: var(--muted); font-size: 12px; padding: 8px 0; grid-column: 1 / -1; }
+
+.dot-whatif { background: #bc8cff; }
+.edge-whatif { stroke: #bc8cff; stroke-width: 2; stroke-dasharray: 5 3; }
+.collapse-halo { fill: none; stroke: var(--red); stroke-width: 2.2; stroke-dasharray: 4 2; opacity: 0.95; }
+
+.curve-svg { width: 100%; height: 210px; display: block; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+.curve-axis { stroke: var(--border); stroke-width: 1; }
+.curve-grid { stroke: #21262d; stroke-width: 1; stroke-dasharray: 2 3; }
+.curve-label { fill: var(--muted); font-family: var(--mono); font-size: 9px; }
+.curve-line { fill: none; stroke: var(--accent); stroke-width: 2.2; }
+.curve-ci { stroke: var(--accent); stroke-width: 1.5; opacity: 0.6; }
+.curve-point { fill: var(--accent); stroke: var(--bg); stroke-width: 1.5; cursor: pointer; }
+.curve-point:hover { r: 6; }
+.curve-collapse-zone { fill: rgba(248, 81, 73, 0.14); stroke: rgba(248, 81, 73, 0.45); stroke-dasharray: 3 3; }
+.curve-collapse-banner {
+  background: rgba(248, 81, 73, 0.12);
+  border: 1px solid rgba(248, 81, 73, 0.4);
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: #ffa198;
+}
+
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+.form-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.form-field label { font-size: 11px; color: var(--muted); }
+.form-field input, .form-field textarea, .form-field select {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-family: inherit;
+}
+.form-field textarea { font-family: var(--mono); font-size: 11.5px; resize: vertical; min-height: 76px; }
+.form-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mode-toggle { display: flex; gap: 4px; margin-bottom: 8px; }
+.mode-toggle .btn { flex: 1; }
+.mode-toggle .btn.active { background: #1f6feb; border-color: #388bfd; color: #fff; }
+.whatif-item {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 9px;
+  margin-bottom: 6px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+}
+.whatif-item label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.status-msg { font-size: 11.5px; margin-top: 6px; color: var(--muted); }
+.status-msg.err { color: #ff7b72; }
+.status-msg.ok { color: var(--green); }

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import difflib
 import json
+import threading
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 from forkworld.tree import compute_tree_values, tree_metrics
@@ -325,3 +328,211 @@ def compute_node_diffs(
         "sibling_diff": sibling_diff,
         "other_step_diff": nodes[other_id].get("diff", "") if other_id else "",
     }
+
+
+def _read_jsonl_tolerant(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    events: list[dict] = []
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(ev, dict):
+            events.append(ev)
+    return events
+
+
+def load_curve_events(run_dir: Path, curve_id: str) -> tuple[list[dict], bool]:
+    """Load events for one success curve from `curves/{curve_id}.jsonl`."""
+    validate_segment(curve_id)
+    path = run_dir / "curves" / f"{curve_id}.jsonl"
+    if not path.is_file():
+        raise FileNotFoundError(f"no curve event log for {curve_id}")
+    events = _read_jsonl_tolerant(path)
+    is_done = any(e.get("type") in {"curve_done", "curve_error"} for e in events)
+    return events, is_done
+
+
+def list_curves(run_dir: Path, tree_id: str) -> list[dict]:
+    """List saved and running success curves for `tree_id`, newest-first."""
+    validate_segment(tree_id)
+    curves_dir = run_dir / "curves"
+    if not curves_dir.is_dir():
+        return []
+
+    prefix = f"{tree_id}__"
+    by_id: dict[str, dict] = {}
+
+    for json_path in curves_dir.glob(f"{prefix}*.json"):
+        data = _read_json(json_path)
+        if data is None:
+            continue
+        cid = data.get("curve_id") or json_path.stem
+        by_id[cid] = {
+            "curve_id": cid,
+            "tree_id": data.get("tree_id", tree_id),
+            "leaf_id": data.get("leaf_id"),
+            "status": data.get("status", "done"),
+            "points": data.get("points", []),
+            "collapse": data.get("collapse"),
+            "metrics": data.get("metrics", {}),
+            "t": max((p.get("t", 0) for p in data.get("points", []) if isinstance(p, dict)), default=0.0),
+        }
+
+    for jsonl_path in curves_dir.glob(f"{prefix}*.jsonl"):
+        cid = jsonl_path.stem
+        if cid in by_id:
+            continue
+        events = _read_jsonl_tolerant(jsonl_path)
+        start_ev = next((e for e in events if e.get("type") in {"curve_queued", "curve_start"}), {})
+        done_ev = next((e for e in reversed(events) if e.get("type") == "curve_done"), None)
+        err_ev = next((e for e in reversed(events) if e.get("type") == "curve_error"), None)
+        pts_map: dict[int, dict] = {}
+        for ev in events:
+            if ev.get("type") == "curve_point" and "depth" in ev:
+                pts_map[int(ev["depth"])] = ev
+        pts = [pts_map[d] for d in sorted(pts_map)]
+        status = "done" if done_ev else ("error" if err_ev else "running")
+        by_id[cid] = {
+            "curve_id": cid,
+            "tree_id": tree_id,
+            "leaf_id": start_ev.get("leaf_id"),
+            "status": status,
+            "points": done_ev.get("points", pts) if done_ev else pts,
+            "collapse": done_ev.get("collapse") if done_ev else None,
+            "metrics": done_ev.get("metrics", {}) if done_ev else {},
+            "error": err_ev.get("error") if err_ev else None,
+            "t": max((e.get("t", 0.0) for e in events), default=0.0),
+        }
+
+    curves = list(by_id.values())
+    curves.sort(key=lambda c: (c.get("t", 0.0), c["curve_id"]), reverse=True)
+    return curves
+
+
+def load_whatif_events(run_dir: Path, tree_id: str, fork_id: str) -> tuple[list[dict], bool]:
+    """Load events for one what-if fork from `whatif/{tree_id}/{fork_id}.jsonl`."""
+    validate_segment(tree_id)
+    validate_segment(fork_id)
+    path = run_dir / "whatif" / tree_id / f"{fork_id}.jsonl"
+    if not path.is_file():
+        raise FileNotFoundError(f"no whatif event log for {tree_id}/{fork_id}")
+    events = _read_jsonl_tolerant(path)
+    is_done = any(e.get("type") in {"whatif_done", "whatif_error"} for e in events)
+    return events, is_done
+
+
+def list_whatifs(run_dir: Path, tree_id: str) -> list[dict]:
+    """List what-if forks for `tree_id`, newest-first."""
+    validate_segment(tree_id)
+    whatif_dir = run_dir / "whatif" / tree_id
+    if not whatif_dir.is_dir():
+        return []
+
+    items: list[dict] = []
+    for jsonl_path in whatif_dir.glob("*.jsonl"):
+        fork_id = jsonl_path.stem
+        events = _read_jsonl_tolerant(jsonl_path)
+        start_ev = next((e for e in events if e.get("type") in {"whatif_queued", "whatif_start"}), {})
+        done_ev = next((e for e in reversed(events) if e.get("type") == "whatif_done"), None)
+        err_ev = next((e for e in reversed(events) if e.get("type") == "whatif_error"), None)
+        status = "done" if done_ev else ("error" if err_ev else "running")
+        items.append(
+            {
+                "fork_id": fork_id,
+                "tree_id": tree_id,
+                "status": status,
+                "mode": start_ev.get("mode", "hint"),
+                "target_node_id": start_ev.get("target_node_id"),
+                "fork_from_node_id": start_ev.get("fork_from_node_id") or start_ev.get("target_node_id"),
+                "hint": start_ev.get("hint", ""),
+                "action": start_ev.get("action", ""),
+                "samples": start_ev.get("samples", 0),
+                "leaves_scored": done_ev.get("leaves_scored", 0) if done_ev else 0,
+                "leaves_solved": done_ev.get("leaves_solved", 0) if done_ev else 0,
+                "any_solved": bool(done_ev.get("any_solved", False)) if done_ev else False,
+                "error": err_ev.get("error") if err_ev else None,
+                "t": max((e.get("t", 0.0) for e in events), default=0.0),
+            }
+        )
+    items.sort(key=lambda w: (w.get("t", 0.0), w["fork_id"]), reverse=True)
+    return items
+
+
+def load_all_whatif_events(run_dir: Path, tree_id: str) -> list[dict]:
+    """Load all saved what-if `node` and `node_update` events for `tree_id`."""
+    validate_segment(tree_id)
+    whatif_dir = run_dir / "whatif" / tree_id
+    if not whatif_dir.is_dir():
+        return []
+    merged: list[dict] = []
+    for jsonl_path in sorted(whatif_dir.glob("*.jsonl")):
+        for ev in _read_jsonl_tolerant(jsonl_path):
+            if ev.get("type") in {"node", "node_update"}:
+                merged.append(ev)
+    return merged
+
+
+class QuotaTracker:
+    """UTC daily quota tracker persisted to `runs_dir / '_quota.json'`."""
+
+    def __init__(
+        self,
+        runs_dir: Path,
+        daily_limit: int,
+        reload_fn: Callable[[], None] | None = None,
+        commit_fn: Callable[[], None] | None = None,
+    ) -> None:
+        self.runs_dir = runs_dir
+        self.daily_limit = max(0, daily_limit)
+        self.reload_fn = reload_fn
+        self.commit_fn = commit_fn
+        self._lock = threading.Lock()
+
+    @property
+    def _path(self) -> Path:
+        return self.runs_dir / "_quota.json"
+
+    @staticmethod
+    def _today() -> str:
+        return datetime.now(UTC).strftime("%Y-%m-%d")
+
+    def _read_state(self) -> dict:
+        data = _read_json(self._path)
+        return data if isinstance(data, dict) else {}
+
+    def remaining(self) -> int:
+        with self._lock:
+            if self.reload_fn is not None:
+                self.reload_fn()
+            state = self._read_state()
+            day_rec = state.get(self._today(), {})
+            used = int(day_rec.get("count", 0)) if isinstance(day_rec, dict) else 0
+            return max(0, self.daily_limit - used)
+
+    def consume(self, kind: str, meta: dict | None = None) -> tuple[bool, int]:
+        with self._lock:
+            if self.reload_fn is not None:
+                self.reload_fn()
+            today = self._today()
+            state = self._read_state()
+            day_rec = state.get(today)
+            if not isinstance(day_rec, dict):
+                day_rec = {"count": 0, "items": []}
+            used = int(day_rec.get("count", 0))
+            if used >= self.daily_limit:
+                return False, 0
+            day_rec["count"] = used + 1
+            items = day_rec.setdefault("items", [])
+            if isinstance(items, list):
+                items.append({"kind": kind, **(meta or {})})
+            state[today] = day_rec
+            self.runs_dir.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(json.dumps(state, indent=2) + "\n")
+            if self.commit_fn is not None:
+                self.commit_fn()
+            return True, max(0, self.daily_limit - day_rec["count"])

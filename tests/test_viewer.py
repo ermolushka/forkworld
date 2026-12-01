@@ -248,3 +248,118 @@ def test_fastapi_endpoints_and_sse(tmp_path: Path) -> None:
     assert "id: 3" in body
     assert "event: tree_done" in body
     assert "event: stream_end" in body
+
+
+def test_curve_whatif_endpoints_auth_quota_and_merged_diffs(tmp_path: Path) -> None:
+    runs_dir = _make_sample_runs(tmp_path)
+    run_id = "20261130-120000-train"
+    tree_id = "pkg-002"
+    run_dir = runs_dir / run_id
+
+    # Seed a saved curve and a saved what-if fork
+    _write_jsonl(
+        run_dir / "curves" / f"{tree_id}__n2__c1.jsonl",
+        [
+            {"type": "curve_start", "curve_id": f"{tree_id}__n2__c1", "tree_id": tree_id, "leaf_id": "n2", "t": 1.0},
+            {"type": "curve_point", "depth": 0, "node_id": "n0", "solved": 2, "total": 2, "rate": 1.0, "ci_low": 0.34, "ci_high": 1.0, "t": 2.0},
+            {"type": "curve_done", "curve_id": f"{tree_id}__n2__c1", "points": [{"depth": 0, "node_id": "n0", "solved": 2, "total": 2, "rate": 1.0}], "collapse": None, "t": 3.0},
+        ],
+    )
+    _write_jsonl(
+        run_dir / "whatif" / tree_id / "wi_saved.jsonl",
+        [
+            {"type": "whatif_start", "fork_id": "wi_saved", "tree_id": tree_id, "mode": "hint", "target_node_id": "n2", "fork_from_node_id": "n2", "t": 1.0},
+            {
+                "type": "node",
+                "node_id": "wi_saved_n0",
+                "parent_id": "n2",
+                "depth": 2,
+                "whatif_id": "wi_saved",
+                "tool_calls": [{"name": "edit_file", "arguments": {"path": "app.py", "old": "return a * b", "new": "return a + b"}}],
+                "diff": "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a * b\n+    return a + b\n",
+                "status": "success",
+                "reward": 1.0,
+                "t": 2.0,
+            },
+            {"type": "whatif_done", "fork_id": "wi_saved", "leaves_scored": 1, "leaves_solved": 1, "any_solved": True, "t": 3.0},
+        ],
+    )
+
+    # Without password configured -> 503 on POST
+    app_disabled = create_app(runs_dir)
+    c_dis = TestClient(app_disabled)
+    assert c_dis.get("/api/capabilities").json()["live_enabled"] is False
+    assert c_dis.post(f"/api/runs/{run_id}/trees/{tree_id}/curve", json={"leaf_id": "n2"}).status_code == 503
+
+    # With password and daily_limit=2
+    spawned: list[tuple] = []
+    app = create_app(
+        runs_dir,
+        demo_password="secret",
+        daily_limit=2,
+        spawn_curve=lambda *args: spawned.append(("curve", *args)),
+        spawn_whatif=lambda *args: spawned.append(("whatif", *args)),
+    )
+    client = TestClient(app)
+
+    cap = client.get("/api/capabilities").json()
+    assert cap == {"live_enabled": True, "daily_limit": 2, "remaining_today": 2}
+
+    # Read endpoints & SSE
+    curves = client.get(f"/api/runs/{run_id}/trees/{tree_id}/curves").json()["curves"]
+    assert len(curves) == 1
+    assert curves[0]["curve_id"] == f"{tree_id}__n2__c1"
+
+    with client.stream("GET", f"/api/runs/{run_id}/trees/{tree_id}/curves/{tree_id}__n2__c1/stream") as resp:
+        assert resp.status_code == 200
+        c_body = "".join(resp.iter_text())
+    assert "event: curve_done" in c_body
+
+    whatifs = client.get(f"/api/runs/{run_id}/trees/{tree_id}/whatifs").json()["whatifs"]
+    assert len(whatifs) == 1
+    assert whatifs[0]["fork_id"] == "wi_saved"
+
+    with client.stream("GET", f"/api/runs/{run_id}/trees/{tree_id}/whatif/wi_saved/stream") as resp:
+        assert resp.status_code == 200
+        w_body = "".join(resp.iter_text())
+    assert "event: whatif_done" in w_body
+
+    # Merged diff works for what-if node against base node
+    wi_diff = client.get(f"/api/runs/{run_id}/trees/{tree_id}/diff?node=wi_saved_n0&other=n1").json()
+    assert wi_diff["from_root_diff"] != ""
+    assert wi_diff["sibling_diff"] == ""  # both n1 and wi_saved_n0 end with return a + b
+
+    # Auth check: wrong password -> 401
+    assert (
+        client.post(
+            f"/api/runs/{run_id}/trees/{tree_id}/curve",
+            headers={"X-Forkworld-Password": "wrong"},
+            json={"leaf_id": "n2"},
+        ).status_code
+        == 401
+    )
+
+    # Valid POSTs consume quota (2 allowed, 3rd -> 429)
+    r1 = client.post(
+        f"/api/runs/{run_id}/trees/{tree_id}/curve",
+        headers={"X-Forkworld-Password": "secret"},
+        json={"leaf_id": "n2"},
+    )
+    assert r1.status_code == 200
+    assert r1.json()["remaining_today"] == 1
+
+    r2 = client.post(
+        f"/api/runs/{run_id}/trees/{tree_id}/whatif",
+        headers={"X-Forkworld-Password": "secret"},
+        json={"node_id": "n2", "mode": "hint", "hint": "use +"},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["remaining_today"] == 0
+
+    r3 = client.post(
+        f"/api/runs/{run_id}/trees/{tree_id}/curve",
+        headers={"X-Forkworld-Password": "secret"},
+        json={"leaf_id": "n2"},
+    )
+    assert r3.status_code == 429
+    assert len(spawned) == 2
