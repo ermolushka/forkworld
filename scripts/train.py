@@ -119,6 +119,9 @@ def main() -> None:
             "gate_c_tree",
             "gate_c_linear",
             "gate_c_both",
+            "main_linear",
+            "main_tree",
+            "main_both",
             "overfit_linear",
             "overfit_tree",
             "overfit_both",
@@ -175,6 +178,13 @@ def main() -> None:
         tree_cfg = preset_config("gate_c_tree")
         _spawn(fn, f"{stamp}-gate-c-linear", linear_cfg, train_jsonl, eval_jsonl)
         _spawn(fn, f"{stamp}-gate-c-tree", tree_cfg, train_jsonl, eval_jsonl)
+        return
+
+    if args.preset == "main_both":
+        linear_cfg = preset_config("main_linear")
+        tree_cfg = preset_config("main_tree")
+        _spawn(fn, f"{stamp}-main-linear", linear_cfg, train_jsonl, eval_jsonl)
+        _spawn(fn, f"{stamp}-main-tree", tree_cfg, train_jsonl, eval_jsonl)
         return
 
     if args.preset == "overfit_both":

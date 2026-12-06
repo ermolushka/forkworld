@@ -45,6 +45,7 @@ class TrainConfig:
     clip_eps: float = 0.2
     kl_coef: float = 0.02
     target_kl: float = 0.0
+    target_update_tokens: int = 0
     positive_only: bool = False
     max_grad_norm: float = 1.0
     max_train_len: int = 8192
@@ -119,13 +120,14 @@ def preset_config(name: str) -> TrainConfig:
             max_tokens=512,
             temperature=0.8,
             eval_every=4,
-            eval_tasks=60,
+            eval_tasks=119,
             eval_samples=1,
-            eval_temperature=0.2,
-            lr=3e-5,
+            eval_temperature=0.0,
+            lr=1.5e-5,
             ppo_epochs=4,
             kl_coef=0.02,
             target_kl=0.02,
+            target_update_tokens=4000,
         )
     if name == "gate_c_linear":
         return TrainConfig(
@@ -135,13 +137,52 @@ def preset_config(name: str) -> TrainConfig:
             max_tokens=512,
             temperature=0.8,
             eval_every=4,
-            eval_tasks=60,
+            eval_tasks=119,
             eval_samples=1,
-            eval_temperature=0.2,
+            eval_temperature=0.0,
             lr=3e-5,
             ppo_epochs=4,
             kl_coef=0.02,
             target_kl=0.02,
+            target_update_tokens=4000,
+        )
+    if name == "main_linear":
+        return TrainConfig(
+            arm="linear",
+            num_steps=32,
+            tasks_per_step=12,
+            samples_per_task=4,
+            max_tokens=512,
+            temperature=0.8,
+            eval_every=8,
+            eval_tasks=119,
+            eval_samples=1,
+            eval_temperature=0.0,
+            lr=3e-5,
+            ppo_epochs=4,
+            kl_coef=0.02,
+            target_kl=0.02,
+            target_update_tokens=4000,
+        )
+    if name == "main_tree":
+        return TrainConfig(
+            arm="tree",
+            num_steps=32,
+            tasks_per_step=15,
+            branch_at=(0, 4),
+            branch_factor=2,
+            step_budget=56,
+            max_tokens=512,
+            temperature=0.8,
+            eval_every=8,
+            eval_tasks=119,
+            eval_samples=1,
+            eval_temperature=0.0,
+            lr=1.5e-5,
+            ppo_epochs=4,
+            kl_coef=0.02,
+            target_kl=0.02,
+            target_update_tokens=4000,
         )
     if name == "overfit_linear":
         return TrainConfig(

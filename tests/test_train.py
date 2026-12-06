@@ -6,8 +6,8 @@ import pytest
 from forkworld.tasks.smoke import TASKS
 from forkworld.train.advantages import advantage_stats, linear_advantages, tree_advantages
 from forkworld.train.config import TrainConfig, preset_config
-from forkworld.train.grpo import extract_completion, pack_generation_batches
-from forkworld.train.loop import _run_eval, run_training_loop, sample_task_batch
+from forkworld.train.grpo import compute_batch_scale, extract_completion, pack_generation_batches
+from forkworld.train.loop import _run_eval, run_training_loop, sample_task_batch, summarize_eval
 from forkworld.world import Result
 
 SUBMIT = '<tool_call>{"name": "submit", "arguments": {}}</tool_call>'
@@ -394,3 +394,70 @@ def test_linear_and_tree_advantages_positive_only():
     )
     assert [s.item_id for s in tree_samples] == ["tr1:n1"]
     assert tree_samples[0].advantage > 0.0
+
+
+def test_batch_scale_damping():
+    assert compute_batch_scale(1000, 4000) == pytest.approx(0.25)
+    assert compute_batch_scale(4000, 4000) == pytest.approx(1.0)
+    assert compute_batch_scale(8000, 4000) == pytest.approx(1.0)
+    assert compute_batch_scale(100, 0) == pytest.approx(1.0)
+
+
+def test_main_presets():
+    lin = preset_config("main_linear")
+    tree = preset_config("main_tree")
+    for cfg in (lin, tree):
+        assert cfg.eval_tasks == 119
+        assert cfg.eval_temperature == 0.0
+        assert cfg.num_steps == 32
+        assert cfg.target_update_tokens == 4000
+    assert tree.lr < lin.lr
+    assert tree.tasks_per_step > lin.tasks_per_step
+
+
+def test_summarize_eval():
+    records = [
+        {
+            "task": "t1",
+            "sample": 0,
+            "solved": True,
+            "turns": 4,
+            "bugs": ["operator"],
+            "package": "pkg_a",
+            "messages": [],
+            "done": "submitted",
+            "tools_used": ["edit_file"],
+            "valid_turns": 4,
+            "cut_off": 0,
+            "output_tokens": 100,
+            "errors": [],
+        },
+        {
+            "task": "t2",
+            "sample": 0,
+            "solved": False,
+            "turns": 15,
+            "bugs": ["off_by_one"],
+            "package": "pkg_b",
+            "messages": [],
+            "done": "step limit",
+            "tools_used": [],
+            "valid_turns": 10,
+            "cut_off": 0,
+            "output_tokens": 200,
+            "errors": [],
+        },
+    ]
+    out = summarize_eval(
+        records,
+        checkpoint="20261203-122138-gate-c-tree/checkpoint",
+        elapsed_s=12.34,
+        estimated_usd={"function": 1.2, "sandbox": 0.3},
+    )
+    assert out["checkpoint"] == "20261203-122138-gate-c-tree/checkpoint"
+    assert out["pass_at_k"] == pytest.approx(0.5)
+    assert out["mean_turns_solved"] == pytest.approx(4.0)
+    assert out["mean_turns_all"] == pytest.approx(9.5)
+    assert out["elapsed_s"] == pytest.approx(12.3)
+    assert "operator" in out["by_bug_kind"]
+    assert "off_by_one" in out["by_bug_kind"]

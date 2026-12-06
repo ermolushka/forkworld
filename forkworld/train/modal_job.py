@@ -7,19 +7,21 @@ from pathlib import Path
 
 import modal
 
+from forkworld.agent import TOOLS
 from forkworld.ledger import Ledger
-from forkworld.rollout import retry
+from forkworld.rollout import retry, rollout
 from forkworld.score import score
 from forkworld.tasks import load
 from forkworld.train.config import TrainConfig
 from forkworld.train.grpo import LocalPolicyTrainer
-from forkworld.train.loop import _costs, run_training_loop
+from forkworld.train.loop import _append_jsonl, _costs, run_training_loop, summarize_eval
 from forkworld.world import APP_NAME as SANDBOX_APP, SandboxSpec, World, delete_snapshot
 
 TRAIN_SPEC = SandboxSpec(timeout=3600, idle_timeout=1800)
 
 APP_NAME = "forkworld-train"
 FUNCTION = "train_arm"
+EVAL_FUNCTION = "eval_checkpoint"
 VOLUME = "forkworld-runs"
 CACHE_VOLUME = "forkworld-hf-cache"
 GPU = "L40S"
@@ -132,5 +134,137 @@ def train_arm(
             summary = json.loads(summary_path.read_text())
             summary["estimated_usd"] = _costs(folder / "ledger.jsonl")
             summary_path.write_text(json.dumps(summary, indent=2) + "\n")
+        commit()
+    return summary
+
+
+@app.function(
+    name=EVAL_FUNCTION,
+    image=image,
+    gpu=GPU,
+    cpu=CPU,
+    memory=MEMORY,
+    volumes={"/cache": cache, "/runs": runs},
+    timeout=4 * 3600,
+    retries=modal.Retries(max_retries=2, initial_delay=10.0),
+)
+def eval_checkpoint(
+    eval_name: str,
+    eval_tasks_jsonl: str,
+    checkpoint_subpath: str | None = None,
+    model: str = "Qwen/Qwen3-1.7B",
+    revision: str = "",
+    samples: int = 1,
+    temperature: float = 0.0,
+    max_tokens: int = 512,
+    max_steps: int = 15,
+    pool: int = 24,
+    seed: int = 0,
+) -> dict:
+    """Evaluate a base model or saved LoRA checkpoint on Modal, persisting results to `forkworld-runs`."""
+    runs.reload()
+    folder = Path("/runs/evals") / eval_name
+    folder.mkdir(parents=True, exist_ok=True)
+
+    cfg = TrainConfig(
+        arm="linear",
+        model=model,
+        revision=revision,
+        max_tokens=max_tokens,
+        max_steps=max_steps,
+        pool=pool,
+        seed=seed,
+        eval_temperature=temperature,
+        eval_samples=samples,
+    )
+    (folder / "config.json").write_text(
+        json.dumps(
+            {
+                "eval_name": eval_name,
+                "checkpoint_subpath": checkpoint_subpath,
+                "model": cfg.model,
+                "revision": cfg.revision,
+                "samples": samples,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "max_steps": max_steps,
+                "pool": pool,
+                "seed": seed,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    eval_path = folder / "eval_tasks.jsonl"
+    if not eval_path.exists():
+        eval_path.write_text(eval_tasks_jsonl)
+    tasks = load(eval_path)
+    runs.commit()
+
+    ledger = Ledger(folder / "ledger.jsonl")
+    sandboxes = modal.App.lookup(SANDBOX_APP, create_if_missing=True)
+    retry(lambda: World.create(sandboxes, {}, ledger=ledger).close(), attempts=7)
+
+    lock = threading.Lock()
+    records_path = folder / "records.jsonl"
+    if records_path.exists():
+        records_path.unlink()
+
+    def commit() -> None:
+        with lock:
+            runs.commit()
+
+    started = time.time()
+    records: list[dict] = []
+    summary: dict = {}
+    try:
+        trainer = LocalPolicyTrainer(cfg)
+        cache.commit()
+        if checkpoint_subpath:
+            ckpt_dir = Path("/runs") / checkpoint_subpath
+            adapter_file = ckpt_dir / "adapter" / "adapter_model.safetensors"
+            if not adapter_file.exists():
+                raise FileNotFoundError(f"checkpoint adapter not found: {adapter_file}")
+            trainer.load_checkpoint(ckpt_dir)
+            print(f"loaded checkpoint {checkpoint_subpath}", flush=True)
+
+        jobs = [(task, s) for task in tasks for s in range(samples)]
+
+        def on_done(rec: dict, _traj: dict) -> None:
+            with lock:
+                records.append(rec)
+                _append_jsonl(records_path, rec)
+                if len(records) % 20 == 0:
+                    runs.commit()
+
+        rollout(
+            jobs,
+            generate=lambda convs, seeds: trainer.generate(
+                convs,
+                TOOLS,
+                seeds,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=cfg.top_p,
+                top_k=cfg.top_k,
+            ),
+            start=lambda task: World.create(sandboxes, task.files, TRAIN_SPEC, ledger),
+            score=lambda task, sources: score(sandboxes, task, sources, ledger),
+            on_done=on_done,
+            pool=pool,
+            max_steps=max_steps,
+            seed=seed,
+            log=lambda line: print(line, flush=True),
+        )
+    finally:
+        seconds = time.time() - started
+        ledger.record("function", cfg.model, seconds, CPU, MEMORY, gpu=GPU)
+        summary = summarize_eval(
+            records,
+            checkpoint=checkpoint_subpath,
+            elapsed_s=seconds,
+            estimated_usd=_costs(folder / "ledger.jsonl"),
+        )
+        (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         commit()
     return summary

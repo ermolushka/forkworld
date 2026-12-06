@@ -113,6 +113,30 @@ def _run_eval(
     }
 
 
+def summarize_eval(
+    records: list[dict],
+    *,
+    checkpoint: str | None,
+    elapsed_s: float,
+    estimated_usd: dict,
+) -> dict:
+    """Summarize standalone checkpoint evaluation records."""
+    summary = summarize(records)
+    scored = [r for r in records if r.get("solved") is not None]
+    solved_turns = [r["turns"] for r in scored if r.get("solved")]
+    all_turns = [r["turns"] for r in records if "turns" in r]
+    tasks_solved_any = summary["tasks_all_solved"] + len(summary["tasks_mixed"])
+    return {
+        **summary,
+        "checkpoint": checkpoint,
+        "pass_at_k": round(tasks_solved_any / max(summary["tasks"], 1), 3),
+        "mean_turns_solved": round(sum(solved_turns) / len(solved_turns), 2) if solved_turns else None,
+        "mean_turns_all": round(sum(all_turns) / len(all_turns), 2) if all_turns else None,
+        "elapsed_s": round(elapsed_s, 1),
+        "estimated_usd": estimated_usd,
+    }
+
+
 def _write_summary(folder: Path, state: str, config: TrainConfig) -> dict:
     metrics = _read_jsonl(folder / "metrics.jsonl")
     evals = _read_jsonl(folder / "eval.jsonl")

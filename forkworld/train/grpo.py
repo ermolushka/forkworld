@@ -29,6 +29,13 @@ def extract_completion(
     return cleaned, "length"
 
 
+def compute_batch_scale(total_tokens: int, target_update_tokens: int) -> float:
+    """Scale down gradient steps when an update has fewer tokens than target_update_tokens."""
+    if target_update_tokens <= 0 or total_tokens >= target_update_tokens:
+        return 1.0
+    return max(0.0, total_tokens / target_update_tokens)
+
+
 def pack_generation_batches(
     indices: list[int],
     lengths: list[int],
@@ -244,6 +251,7 @@ class LocalPolicyTrainer:
                 "clip_frac": 0.0,
                 "approx_kl": 0.0,
                 "grad_norm": 0.0,
+                "batch_scale": 0.0,
             }
 
         torch.cuda.empty_cache()
@@ -269,6 +277,7 @@ class LocalPolicyTrainer:
 
         trainable = [p for p in self.model.parameters() if p.requires_grad]
         total_tokens = sum(len(s.token_ids) for s in valid)
+        batch_scale = compute_batch_scale(total_tokens, self.config.target_update_tokens)
         rng = random.Random(seed)
         indices = list(range(len(valid)))
 
@@ -309,7 +318,7 @@ class LocalPolicyTrainer:
                 kl_token = torch.clamp(torch.exp(kl_diff) - kl_diff - 1.0, max=10.0)
 
                 token_loss = pg_token + self.config.kl_coef * kl_token
-                scaled_loss = (sample.weight * token_loss.sum()) / total_weight
+                scaled_loss = batch_scale * (sample.weight * token_loss.sum()) / total_weight
                 if not torch.isfinite(scaled_loss):
                     non_finite = True
                     break
@@ -358,6 +367,7 @@ class LocalPolicyTrainer:
             "clip_frac": round(clip_sum / denom, 6),
             "approx_kl": round(approx_kl_sum / denom, 6),
             "grad_norm": round(grad_norm_last, 6),
+            "batch_scale": round(batch_scale, 4),
         }
 
     def save_checkpoint(self, path: Path) -> None:
