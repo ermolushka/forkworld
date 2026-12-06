@@ -7,7 +7,7 @@ from forkworld.tasks.smoke import TASKS
 from forkworld.train.advantages import advantage_stats, linear_advantages, tree_advantages
 from forkworld.train.config import TrainConfig, preset_config
 from forkworld.train.grpo import extract_completion, pack_generation_batches
-from forkworld.train.loop import run_training_loop, sample_task_batch
+from forkworld.train.loop import _run_eval, run_training_loop, sample_task_batch
 from forkworld.world import Result
 
 SUBMIT = '<tool_call>{"name": "submit", "arguments": {}}</tool_call>'
@@ -277,3 +277,120 @@ def test_training_loop_and_resume(tmp_path: Path, arm: str):
     assert trainer2.step_calls == 1
     assert summary2["completed_steps"] == 3
     assert len((tmp_path / "metrics.jsonl").read_text().splitlines()) == 3
+
+
+def test_linear_advantages_episode_length_normalization():
+    # Sample 0 solves in 2 tokens; sample 1 fails in 10 tokens (two turns of 4 + 6).
+    # Without normalization, negative tokens would outweigh positive tokens 5:1.
+    records = [
+        {"task": "t1", "sample": 0, "solved": True},
+        {"task": "t1", "sample": 1, "solved": False},
+    ]
+    trajectories = [
+        {"task": "t1", "sample": 0, "turns": [{"prompt_ids": [1], "token_ids": [10, 11], "finish": "stop"}]},
+        {
+            "task": "t1",
+            "sample": 1,
+            "turns": [
+                {"prompt_ids": [1], "token_ids": [20, 21, 22, 23], "finish": "stop"},
+                {"prompt_ids": [1, 20], "token_ids": [30, 31, 32, 33, 34, 35], "finish": "stop"},
+            ],
+        },
+    ]
+    samples = linear_advantages(records, trajectories)
+    by_id = {s.item_id: s for s in samples}
+    assert by_id["s0:t0"].weight == pytest.approx(1.0 / 2)
+    assert by_id["s1:t0"].weight == pytest.approx(1.0 / 10)
+    assert by_id["s1:t1"].weight == pytest.approx(1.0 / 10)
+    assert advantage_stats(samples)["weighted_adv_sum"] == pytest.approx(0.0)
+
+
+def test_tree_advantages_segment_length_normalization():
+    # Branch at n0 into n1 (solved, 1 token) and n2 -> n3 (failed, 2 + 5 = 7 tokens).
+    nodes = {
+        "n0": {"node_id": "n0", "parent_id": None, "depth": 0},
+        "n1": {"node_id": "n1", "parent_id": "n0", "depth": 1, "reward": 1.0, "solved": True},
+        "n2": {"node_id": "n2", "parent_id": "n0", "depth": 1},
+        "n3": {"node_id": "n3", "parent_id": "n2", "depth": 2, "reward": 0.0, "solved": False},
+    }
+    trajectories = {
+        "n1": {"prompt_ids": [1], "token_ids": [10], "finish": "stop"},
+        "n2": {"prompt_ids": [1], "token_ids": [20, 21], "finish": "stop"},
+        "n3": {"prompt_ids": [1, 20], "token_ids": [30, 31, 32, 33, 34], "finish": "stop"},
+    }
+    samples = tree_advantages(
+        [{"tree_id": "t1", "task": "t1", "nodes": nodes}],
+        [{"tree_id": "t1", "task": "t1", "nodes": trajectories}],
+    )
+    by_id = {s.item_id: s for s in samples}
+    assert by_id["t1:n1"].weight == pytest.approx(1.0)
+    assert by_id["t1:n2"].weight == pytest.approx(1.0 / 7)
+    assert by_id["t1:n3"].weight == pytest.approx(1.0 / 7)
+    assert advantage_stats(samples)["weighted_adv_sum"] == pytest.approx(0.0)
+
+
+def test_eval_uses_eval_temperature_and_overfit_presets_roundtrip():
+    seen_temps: list[float] = []
+
+    class _TempTrainer(_FakeTrainer):
+        def generate(self, conversations, tools, seeds, **kwargs):
+            seen_temps.append(kwargs["temperature"])
+            return super().generate(conversations, tools, seeds, **kwargs)
+
+    cfg = preset_config("overfit_linear")
+    assert TrainConfig.from_dict(cfg.to_dict()) == cfg
+    tree_cfg = preset_config("overfit_tree")
+    assert TrainConfig.from_dict(tree_cfg.to_dict()) == tree_cfg
+    rft_cfg = preset_config("overfit_rft")
+    assert rft_cfg.positive_only is True
+    assert rft_cfg.target_kl == pytest.approx(0.02)
+    assert TrainConfig.from_dict(rft_cfg.to_dict()) == rft_cfg
+
+    tasks = list(TASKS[:2])
+    _run_eval(
+        0,
+        tasks,
+        cfg,
+        _TempTrainer(),
+        start=lambda t: _FakeWorld(t),
+        grade=lambda _t, _s: True,
+        log=lambda _m: None,
+    )
+    assert seen_temps and all(t == pytest.approx(cfg.eval_temperature) for t in seen_temps)
+
+
+def test_linear_and_tree_advantages_positive_only():
+    # Even when all episodes for a task are solved, positive_only keeps solved ones with adv=1.0.
+    records = [
+        {"task": "t1", "sample": 0, "solved": True},
+        {"task": "t1", "sample": 1, "solved": True},
+        {"task": "t2", "sample": 0, "solved": True},
+        {"task": "t2", "sample": 1, "solved": False},
+    ]
+    trajectories = [
+        {"task": "t1", "sample": 0, "turns": [{"prompt_ids": [1], "token_ids": [2, 3], "finish": "stop"}]},
+        {"task": "t1", "sample": 1, "turns": [{"prompt_ids": [1], "token_ids": [4], "finish": "stop"}]},
+        {"task": "t2", "sample": 0, "turns": [{"prompt_ids": [1], "token_ids": [5], "finish": "stop"}]},
+        {"task": "t2", "sample": 1, "turns": [{"prompt_ids": [1], "token_ids": [6], "finish": "stop"}]},
+    ]
+    lin_samples = linear_advantages(records, trajectories, positive_only=True)
+    assert [s.item_id for s in lin_samples] == ["s0:t0", "s1:t0", "s0:t0"]
+    assert all(s.advantage == pytest.approx(1.0) for s in lin_samples)
+    assert lin_samples[0].weight == pytest.approx(0.5)
+
+    nodes = {
+        "n0": {"node_id": "n0", "parent_id": None, "depth": 0},
+        "n1": {"node_id": "n1", "parent_id": "n0", "depth": 1, "reward": 1.0, "solved": True},
+        "n2": {"node_id": "n2", "parent_id": "n0", "depth": 1, "reward": 0.0, "solved": False},
+    }
+    node_trajs = {
+        "n1": {"prompt_ids": [1], "token_ids": [10], "finish": "stop"},
+        "n2": {"prompt_ids": [1], "token_ids": [20], "finish": "stop"},
+    }
+    tree_samples = tree_advantages(
+        [{"tree_id": "tr1", "task": "t1", "nodes": nodes}],
+        [{"tree_id": "tr1", "task": "t1", "nodes": node_trajs}],
+        positive_only=True,
+    )
+    assert [s.item_id for s in tree_samples] == ["tr1:n1"]
+    assert tree_samples[0].advantage > 0.0

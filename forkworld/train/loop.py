@@ -87,7 +87,7 @@ def _run_eval(
             TOOLS,
             seeds,
             max_tokens=config.max_tokens,
-            temperature=config.temperature,
+            temperature=config.eval_temperature,
             top_p=config.top_p,
             top_k=config.top_k,
         ),
@@ -206,7 +206,7 @@ def run_training_loop(
                 seed=config.seed + step * 1000,
                 log=log,
             )
-            samples = linear_advantages(records, trajs)
+            samples = linear_advantages(records, trajs, positive_only=config.positive_only)
             rollout_summary = summarize(records)
             rollout_stats = {
                 "solve_rate": rollout_summary["solve_rate"],
@@ -239,7 +239,7 @@ def run_training_loop(
                 seed=config.seed + step * 1000,
                 log=log,
             )
-            samples = tree_advantages(tree_records, tree_trajs)
+            samples = tree_advantages(tree_records, tree_trajs, positive_only=config.positive_only)
             tree_summary = summarize_trees(tree_records)
             rollout_stats = {
                 "tree_solve_rate": tree_summary["tree_solve_rate"],

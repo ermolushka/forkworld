@@ -111,7 +111,20 @@ def status(name: str, wait: bool = False) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Launch and manage Modal training runs")
-    parser.add_argument("--preset", choices=["smoke_tree", "smoke_linear", "gate_c_tree", "gate_c_linear", "gate_c_both"])
+    parser.add_argument(
+        "--preset",
+        choices=[
+            "smoke_tree",
+            "smoke_linear",
+            "gate_c_tree",
+            "gate_c_linear",
+            "gate_c_both",
+            "overfit_linear",
+            "overfit_tree",
+            "overfit_both",
+            "overfit_rft",
+        ],
+    )
     parser.add_argument("--arm", choices=["linear", "tree"], default="tree")
     parser.add_argument("--name", help="Custom run name (default: timestamped)")
     parser.add_argument("--num-steps", type=int)
@@ -145,9 +158,14 @@ def main() -> None:
             _ = call
         return
 
-    train_jsonl = (args.tasks_dir / "train.jsonl").read_text()
-    eval_path = args.tasks_dir / "heldout.jsonl"
-    eval_jsonl = eval_path.read_text() if eval_path.exists() else None
+    if args.preset in ("overfit_linear", "overfit_tree", "overfit_both", "overfit_rft"):
+        overfit_jsonl = (args.tasks_dir / "overfit.jsonl").read_text()
+        train_jsonl = overfit_jsonl
+        eval_jsonl = overfit_jsonl
+    else:
+        train_jsonl = (args.tasks_dir / "train.jsonl").read_text()
+        eval_path = args.tasks_dir / "heldout.jsonl"
+        eval_jsonl = eval_path.read_text() if eval_path.exists() else None
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     fn = _deploy()
@@ -157,6 +175,13 @@ def main() -> None:
         tree_cfg = preset_config("gate_c_tree")
         _spawn(fn, f"{stamp}-gate-c-linear", linear_cfg, train_jsonl, eval_jsonl)
         _spawn(fn, f"{stamp}-gate-c-tree", tree_cfg, train_jsonl, eval_jsonl)
+        return
+
+    if args.preset == "overfit_both":
+        linear_cfg = preset_config("overfit_linear")
+        tree_cfg = preset_config("overfit_tree")
+        _spawn(fn, f"{stamp}-overfit-linear", linear_cfg, train_jsonl, eval_jsonl)
+        _spawn(fn, f"{stamp}-overfit-tree", tree_cfg, train_jsonl, eval_jsonl)
         return
 
     if args.preset:

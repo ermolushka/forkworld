@@ -39,17 +39,20 @@ class TrainConfig:
         "down_proj",
     )
     # GRPO / optimizer
-    lr: float = 2e-5
+    lr: float = 3e-5
     weight_decay: float = 0.0
     ppo_epochs: int = 2
     clip_eps: float = 0.2
     kl_coef: float = 0.02
+    target_kl: float = 0.0
+    positive_only: bool = False
     max_grad_norm: float = 1.0
     max_train_len: int = 8192
     # Eval & checkpointing
     eval_every: int = 10
     eval_tasks: int = 30
     eval_samples: int = 2
+    eval_temperature: float = 0.2
     checkpoint_every: int = 1
     # Hardware
     gpu: str = "L40S"
@@ -109,20 +112,91 @@ def preset_config(name: str) -> TrainConfig:
         return TrainConfig(
             arm="tree",
             num_steps=16,
-            tasks_per_step=8,
+            tasks_per_step=12,
+            branch_at=(0, 4),
+            branch_factor=2,
+            step_budget=56,
             max_tokens=512,
+            temperature=0.8,
             eval_every=4,
-            eval_tasks=20,
-            eval_samples=2,
+            eval_tasks=60,
+            eval_samples=1,
+            eval_temperature=0.2,
+            lr=3e-5,
+            ppo_epochs=4,
+            kl_coef=0.02,
+            target_kl=0.02,
         )
     if name == "gate_c_linear":
         return TrainConfig(
             arm="linear",
             num_steps=16,
-            tasks_per_step=8,
+            tasks_per_step=12,
             max_tokens=512,
+            temperature=0.8,
             eval_every=4,
-            eval_tasks=20,
+            eval_tasks=60,
+            eval_samples=1,
+            eval_temperature=0.2,
+            lr=3e-5,
+            ppo_epochs=4,
+            kl_coef=0.02,
+            target_kl=0.02,
+        )
+    if name == "overfit_linear":
+        return TrainConfig(
+            arm="linear",
+            num_steps=12,
+            tasks_per_step=8,
+            samples_per_task=4,
+            max_tokens=512,
+            temperature=0.8,
+            eval_every=3,
+            eval_tasks=8,
             eval_samples=2,
+            eval_temperature=0.2,
+            lr=5e-5,
+            ppo_epochs=4,
+            kl_coef=0.02,
+            target_kl=0.02,
+            positive_only=False,
+        )
+    if name == "overfit_tree":
+        return TrainConfig(
+            arm="tree",
+            num_steps=12,
+            tasks_per_step=8,
+            branch_at=(0, 4),
+            branch_factor=2,
+            step_budget=56,
+            max_tokens=512,
+            temperature=0.8,
+            eval_every=3,
+            eval_tasks=8,
+            eval_samples=2,
+            eval_temperature=0.2,
+            lr=5e-5,
+            ppo_epochs=4,
+            kl_coef=0.02,
+            target_kl=0.02,
+            positive_only=False,
+        )
+    if name == "overfit_rft":
+        return TrainConfig(
+            arm="linear",
+            num_steps=12,
+            tasks_per_step=8,
+            samples_per_task=4,
+            max_tokens=512,
+            temperature=0.8,
+            eval_every=3,
+            eval_tasks=8,
+            eval_samples=2,
+            eval_temperature=0.2,
+            lr=5e-5,
+            ppo_epochs=4,
+            kl_coef=0.01,
+            target_kl=0.02,
+            positive_only=True,
         )
     raise ValueError(f"unknown preset: {name!r}")

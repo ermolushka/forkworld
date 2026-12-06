@@ -165,20 +165,26 @@ class LocalPolicyTrainer:
                 attention_mask = torch.tensor(mask_rows, dtype=torch.long, device=self.device)
 
                 torch.manual_seed(seeds[chunk_idx[0]])
-                out = self.model.generate(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    max_new_tokens=max_new,
-                    do_sample=True,
-                    temperature=temp,
-                    top_p=p_val,
-                    top_k=k_val,
-                    pad_token_id=pad_id,
-                    eos_token_id=eos_id,
-                    logits_to_keep=1,
-                    output_scores=False,
-                    return_dict_in_generate=True,
-                )
+                gen_kwargs: dict = {
+                    "input_ids": input_ids,
+                    "attention_mask": attention_mask,
+                    "max_new_tokens": max_new,
+                    "pad_token_id": pad_id,
+                    "eos_token_id": eos_id,
+                    "logits_to_keep": 1,
+                    "output_scores": False,
+                    "return_dict_in_generate": True,
+                }
+                if temp <= 0.0:
+                    gen_kwargs["do_sample"] = False
+                else:
+                    gen_kwargs.update(
+                        do_sample=True,
+                        temperature=temp,
+                        top_p=p_val,
+                        top_k=k_val,
+                    )
+                out = self.model.generate(**gen_kwargs)
                 sequences = out.sequences[:, max_len:].tolist()
                 del out, input_ids, attention_mask
                 for i, gen_ids in zip(chunk_idx, sequences):
@@ -226,7 +232,8 @@ class LocalPolicyTrainer:
             and len(s.token_ids) >= 1
             and len(s.prompt_ids) + len(s.token_ids) <= self.config.max_train_len
         ]
-        if not valid:
+        total_weight = sum(s.weight * len(s.token_ids) for s in valid)
+        if not valid or total_weight <= 0.0:
             return {
                 "skipped": True,
                 "num_samples": 0,
@@ -298,27 +305,26 @@ class LocalPolicyTrainer:
                 ) * adv
                 pg_token = -torch.minimum(unclipped, clipped)
 
-                kl_diff = torch.clamp(ref_lp - new_lp, -20.0, 20.0)
-                kl_token = torch.exp(kl_diff) - kl_diff - 1.0
+                kl_diff = torch.clamp(ref_lp - new_lp, -5.0, 5.0)
+                kl_token = torch.clamp(torch.exp(kl_diff) - kl_diff - 1.0, max=10.0)
 
                 token_loss = pg_token + self.config.kl_coef * kl_token
-                scaled_loss = token_loss.sum() / total_tokens
+                scaled_loss = (sample.weight * token_loss.sum()) / total_weight
                 if not torch.isfinite(scaled_loss):
                     non_finite = True
                     break
                 scaled_loss.backward()
 
                 with torch.no_grad():
-                    n_tok = len(sample.token_ids)
-                    epoch_pg += float(pg_token.sum().item()) / total_tokens
-                    epoch_kl += float(kl_token.sum().item()) / total_tokens
+                    w_norm = sample.weight / total_weight
+                    epoch_pg += float(pg_token.sum().item()) * w_norm
+                    epoch_kl += float(kl_token.sum().item()) * w_norm
                     epoch_loss += float(scaled_loss.item())
                     clipped_mask = (ratio < 1.0 - self.config.clip_eps) | (
                         ratio > 1.0 + self.config.clip_eps
                     )
-                    epoch_clip += float(clipped_mask.float().sum().item()) / total_tokens
-                    epoch_approx_kl += float((old_lp - new_lp).sum().item()) / total_tokens
-                    _ = n_tok
+                    epoch_clip += float(clipped_mask.float().sum().item()) * w_norm
+                    epoch_approx_kl += float((old_lp - new_lp).sum().item()) * w_norm
 
             if non_finite:
                 self.optimizer.zero_grad(set_to_none=True)
@@ -337,6 +343,8 @@ class LocalPolicyTrainer:
             clip_sum += epoch_clip
             approx_kl_sum += epoch_approx_kl
             grad_norm_last = grad_norm
+            if self.config.target_kl > 0.0 and epoch_approx_kl > self.config.target_kl:
+                break
 
         torch.cuda.empty_cache()
         denom = max(epochs_run, 1)

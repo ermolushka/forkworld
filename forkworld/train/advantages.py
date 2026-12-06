@@ -1,6 +1,6 @@
 """Advantage computation for linear GRPO and sibling-advantage tree GRPO."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from forkworld.tree import compute_tree_values
 
@@ -16,9 +16,16 @@ class TurnSample:
     prompt_ids: tuple[int, ...]
     token_ids: tuple[int, ...]
     advantage: float
+    weight: float = 1.0
 
 
-def _make_sample(task_id: str, item_id: str, turn: dict, advantage: float) -> TurnSample | None:
+def _make_sample(
+    task_id: str,
+    item_id: str,
+    turn: dict,
+    advantage: float,
+    weight: float = 1.0,
+) -> TurnSample | None:
     if abs(advantage) <= ADV_EPS:
         return None
     if turn.get("finish") == "context_overflow":
@@ -33,11 +40,16 @@ def _make_sample(task_id: str, item_id: str, turn: dict, advantage: float) -> Tu
         prompt_ids=tuple(prompt_ids),
         token_ids=tuple(token_ids),
         advantage=float(advantage),
+        weight=float(weight),
     )
 
 
-def linear_advantages(records: list[dict], trajectories: list[dict]) -> list[TurnSample]:
-    """Compute leave-one-out group advantages per task for linear episodes."""
+def linear_advantages(
+    records: list[dict],
+    trajectories: list[dict],
+    positive_only: bool = False,
+) -> list[TurnSample]:
+    """Compute leave-one-out group advantages (or RFT positive-only advantages) for linear episodes."""
     traj_by_key: dict[tuple[str, int], dict] = {
         (t["task"], int(t["sample"])): t for t in trajectories
     }
@@ -49,6 +61,25 @@ def linear_advantages(records: list[dict], trajectories: list[dict]) -> list[Tur
 
     samples: list[TurnSample] = []
     for task_id, group in by_task.items():
+        if positive_only:
+            for rec in group:
+                if rec.get("solved") is not True:
+                    continue
+                sample_idx = int(rec["sample"])
+                traj = traj_by_key.get((task_id, sample_idx))
+                if not traj:
+                    continue
+                ep_samples: list[TurnSample] = []
+                for turn_idx, turn in enumerate(traj.get("turns", ())):
+                    item = _make_sample(task_id, f"s{sample_idx}:t{turn_idx}", turn, 1.0)
+                    if item is not None:
+                        ep_samples.append(item)
+                ep_tokens = sum(len(s.token_ids) for s in ep_samples)
+                if ep_tokens > 0:
+                    w = 1.0 / ep_tokens
+                    samples.extend(replace(s, weight=w) for s in ep_samples)
+            continue
+
         if len(group) < 2:
             continue
         rewards = [1.0 if r["solved"] else 0.0 for r in group]
@@ -62,14 +93,51 @@ def linear_advantages(records: list[dict], trajectories: list[dict]) -> list[Tur
             traj = traj_by_key.get((task_id, sample_idx))
             if not traj:
                 continue
+            ep_samples = []
             for turn_idx, turn in enumerate(traj.get("turns", ())):
                 item = _make_sample(task_id, f"s{sample_idx}:t{turn_idx}", turn, adv)
                 if item is not None:
-                    samples.append(item)
+                    ep_samples.append(item)
+            ep_tokens = sum(len(s.token_ids) for s in ep_samples)
+            if ep_tokens > 0:
+                w = 1.0 / ep_tokens
+                samples.extend(replace(s, weight=w) for s in ep_samples)
     return samples
 
 
-def tree_advantages(tree_records: list[dict], tree_trajectories: list[dict]) -> list[TurnSample]:
+def _segment_roots(nodes: dict[str, dict], values: dict[str, float | None]) -> dict[str, str]:
+    """Map each node_id to its branch-segment root ID (or '__trunk__' above the first branch)."""
+    children: dict[str, list[str]] = {nid: [] for nid in nodes}
+    roots: list[str] = []
+    for nid, node in nodes.items():
+        parent_id = node.get("parent_id")
+        if parent_id is None:
+            roots.append(nid)
+        elif parent_id in children:
+            children[parent_id].append(nid)
+
+    segments: dict[str, str] = {}
+
+    def walk(nid: str, seg_id: str) -> None:
+        segments[nid] = seg_id
+        scored_kids = [kid for kid in children[nid] if values.get(kid) is not None]
+        if len(scored_kids) >= 2:
+            for kid in scored_kids:
+                walk(kid, kid)
+        else:
+            for kid in scored_kids:
+                walk(kid, seg_id)
+
+    for root in roots:
+        walk(root, "__trunk__")
+    return segments
+
+
+def tree_advantages(
+    tree_records: list[dict],
+    tree_trajectories: list[dict],
+    positive_only: bool = False,
+) -> list[TurnSample]:
     """Compute sibling-advantage TurnSamples for completed trees, without duplicating shared prefixes.
 
     Every node from a branch child to the next branch point gets the leave-one-out sibling
@@ -107,20 +175,30 @@ def tree_advantages(tree_records: list[dict], tree_trajectories: list[dict]) -> 
             trunk_advantages[idx] = v - (total - v) / (m - 1)
 
     samples: list[TurnSample] = []
-    for idx, (rec, _values, advantages, _root_val) in enumerate(computed):
+    for idx, (rec, values, advantages, _root_val) in enumerate(computed):
         tree_id = rec.get("tree_id") or rec["task"]
         traj = traj_by_tree.get(tree_id)
         if not traj:
             continue
         trunk_adv = trunk_advantages.get(idx, 0.0)
+        seg_roots = _segment_roots(rec.get("nodes") or {}, values)
+        by_seg: dict[str, list[TurnSample]] = {}
         node_trajs = traj.get("nodes", {})
         for node_id, node_traj in node_trajs.items():
             adv = advantages.get(node_id)
             if adv is None:
                 adv = trunk_adv
+            if positive_only and adv <= ADV_EPS:
+                continue
             item = _make_sample(rec["task"], f"{tree_id}:{node_id}", node_traj, adv)
             if item is not None:
-                samples.append(item)
+                seg_id = seg_roots.get(node_id, "__trunk__")
+                by_seg.setdefault(seg_id, []).append(item)
+        for seg_samples in by_seg.values():
+            seg_tokens = sum(len(s.token_ids) for s in seg_samples)
+            if seg_tokens > 0:
+                w = 1.0 / seg_tokens
+                samples.extend(replace(s, weight=w) for s in seg_samples)
     return samples
 
 
@@ -134,6 +212,7 @@ def advantage_stats(samples: list[TurnSample]) -> dict:
             "neg_samples": 0,
             "mean_abs_adv": 0.0,
             "max_abs_adv": 0.0,
+            "weighted_adv_sum": 0.0,
         }
     abs_advs = [abs(s.advantage) for s in samples]
     return {
@@ -143,4 +222,5 @@ def advantage_stats(samples: list[TurnSample]) -> dict:
         "neg_samples": sum(1 for s in samples if s.advantage < 0),
         "mean_abs_adv": round(sum(abs_advs) / len(abs_advs), 4),
         "max_abs_adv": round(max(abs_advs), 4),
+        "weighted_adv_sum": round(sum(s.weight * len(s.token_ids) * s.advantage for s in samples), 6),
     }
