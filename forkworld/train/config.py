@@ -46,6 +46,7 @@ class TrainConfig:
     kl_coef: float = 0.02
     target_kl: float = 0.0
     target_update_tokens: int = 0
+    global_adv_weight: float = 0.0
     positive_only: bool = False
     max_grad_norm: float = 1.0
     max_train_len: int = 8192
@@ -61,6 +62,8 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.arm not in ("linear", "tree"):
             raise ValueError(f"unsupported arm: {self.arm!r}")
+        if not (0.0 <= self.global_adv_weight <= 1.0):
+            raise ValueError(f"global_adv_weight must be in [0, 1]: {self.global_adv_weight!r}")
         if not self.revision:
             rev = policy.MODELS.get(self.model)
             if rev is None:
@@ -183,6 +186,47 @@ def preset_config(name: str) -> TrainConfig:
             kl_coef=0.02,
             target_kl=0.02,
             target_update_tokens=4000,
+        )
+    if name == "main_tree_undamped":
+        return TrainConfig(
+            arm="tree",
+            num_steps=32,
+            tasks_per_step=15,
+            branch_at=(0, 4),
+            branch_factor=2,
+            step_budget=56,
+            max_tokens=512,
+            temperature=0.8,
+            eval_every=8,
+            eval_tasks=119,
+            eval_samples=1,
+            eval_temperature=0.0,
+            lr=3e-5,
+            ppo_epochs=4,
+            kl_coef=0.02,
+            target_kl=0.02,
+            target_update_tokens=0,
+        )
+    if name == "main_tree_hybrid":
+        return TrainConfig(
+            arm="tree",
+            num_steps=32,
+            tasks_per_step=15,
+            branch_at=(0, 4),
+            branch_factor=2,
+            step_budget=56,
+            max_tokens=512,
+            temperature=0.8,
+            eval_every=8,
+            eval_tasks=119,
+            eval_samples=1,
+            eval_temperature=0.0,
+            lr=3e-5,
+            ppo_epochs=4,
+            kl_coef=0.02,
+            target_kl=0.02,
+            target_update_tokens=0,
+            global_adv_weight=0.5,
         )
     if name == "overfit_linear":
         return TrainConfig(

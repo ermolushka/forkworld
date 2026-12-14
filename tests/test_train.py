@@ -90,6 +90,21 @@ def test_config_roundtrip_and_presets():
     assert restored.arm == "tree"
     assert isinstance(restored.branch_at, tuple)
     assert preset_config("gate_c_linear").arm == "linear"
+    undamped = preset_config("main_tree_undamped")
+    assert undamped.arm == "tree"
+    assert undamped.lr == 3e-5
+    assert undamped.target_update_tokens == 0
+    assert TrainConfig.from_dict(undamped.to_dict()) == undamped
+    hybrid = preset_config("main_tree_hybrid")
+    assert hybrid.arm == "tree"
+    assert hybrid.lr == 3e-5
+    assert hybrid.target_update_tokens == 0
+    assert hybrid.global_adv_weight == 0.5
+    assert TrainConfig.from_dict(hybrid.to_dict()) == hybrid
+    with pytest.raises(ValueError, match="global_adv_weight"):
+        TrainConfig(global_adv_weight=-0.1)
+    with pytest.raises(ValueError, match="global_adv_weight"):
+        TrainConfig(global_adv_weight=1.1)
 
 
 def test_linear_advantages_leave_one_out_and_filtering():
@@ -187,6 +202,85 @@ def test_tree_advantages_shared_trunk_across_trees():
     assert set(by_id) == {"tree_a:n1", "tree_b:n1"}
     assert by_id["tree_a:n1"] == pytest.approx(1.0)
     assert by_id["tree_b:n1"] == pytest.approx(-1.0)
+
+
+def _symmetric_4leaf_tree(rewards: tuple[float, float, float, float]):
+    r1, r2, r3, r4 = rewards
+    nodes = {
+        "n0": {"node_id": "n0", "parent_id": None, "depth": 0},
+        "A": {"node_id": "A", "parent_id": "n0", "depth": 1},
+        "B": {"node_id": "B", "parent_id": "n0", "depth": 1},
+        "L1": {"node_id": "L1", "parent_id": "A", "depth": 2, "reward": r1, "solved": r1 == 1.0},
+        "L2": {"node_id": "L2", "parent_id": "A", "depth": 2, "reward": r2, "solved": r2 == 1.0},
+        "L3": {"node_id": "L3", "parent_id": "B", "depth": 2, "reward": r3, "solved": r3 == 1.0},
+        "L4": {"node_id": "L4", "parent_id": "B", "depth": 2, "reward": r4, "solved": r4 == 1.0},
+    }
+    trajs = {
+        "A": {"prompt_ids": [1], "token_ids": [10], "finish": "stop"},
+        "B": {"prompt_ids": [1], "token_ids": [20], "finish": "stop"},
+        "L1": {"prompt_ids": [1, 10], "token_ids": [11], "finish": "stop"},
+        "L2": {"prompt_ids": [1, 10], "token_ids": [12], "finish": "stop"},
+        "L3": {"prompt_ids": [1, 20], "token_ids": [21], "finish": "stop"},
+        "L4": {"prompt_ids": [1, 20], "token_ids": [22], "finish": "stop"},
+    }
+    return [{"tree_id": "t1", "task": "t1", "nodes": nodes}], [{"tree_id": "t1", "task": "t1", "nodes": trajs}]
+
+
+def test_tree_advantages_hybrid_rescues_non_mixed_subtrees():
+    recs, trajs = _symmetric_4leaf_tree((1.0, 1.0, 0.0, 0.0))
+    sib_only = tree_advantages(recs, trajs, global_adv_weight=0.0)
+    assert {s.item_id for s in sib_only} == {"t1:A", "t1:B"}
+
+    hybrid = tree_advantages(recs, trajs, global_adv_weight=0.5)
+    by_id = {s.item_id: s.advantage for s in hybrid}
+    assert set(by_id) == {"t1:A", "t1:B", "t1:L1", "t1:L2", "t1:L3", "t1:L4"}
+    assert by_id["t1:L1"] == pytest.approx(2 / 3)
+    assert by_id["t1:L2"] == pytest.approx(2 / 3)
+    assert by_id["t1:L3"] == pytest.approx(-2 / 3)
+    assert by_id["t1:L4"] == pytest.approx(-2 / 3)
+    assert advantage_stats(hybrid)["weighted_adv_sum"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_tree_advantages_hybrid_sharper_at_mixed_fork():
+    recs, trajs = _symmetric_4leaf_tree((1.0, 0.0, 0.0, 0.0))
+    hybrid = tree_advantages(recs, trajs, global_adv_weight=0.5)
+    by_id = {s.item_id: s.advantage for s in hybrid}
+    assert by_id["t1:L1"] == pytest.approx(1.0)
+    assert by_id["t1:L2"] < by_id["t1:L3"]
+    assert by_id["t1:L3"] == pytest.approx(-1 / 3)
+    assert by_id["t1:L4"] == pytest.approx(-1 / 3)
+    assert advantage_stats(hybrid)["weighted_adv_sum"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_tree_advantages_hybrid_unbalanced_and_pure_global():
+    nodes = {
+        "n0": {"node_id": "n0", "parent_id": None, "depth": 0},
+        "n1": {"node_id": "n1", "parent_id": "n0", "depth": 1, "reward": 1.0, "solved": True},
+        "n2": {"node_id": "n2", "parent_id": "n0", "depth": 1},
+        "n3": {"node_id": "n3", "parent_id": "n2", "depth": 2, "reward": 0.0, "solved": False},
+        "n4": {"node_id": "n4", "parent_id": "n2", "depth": 2, "reward": 0.0, "solved": False},
+    }
+    trajs = {
+        "n1": {"prompt_ids": [1, 2], "token_ids": [10, 11, 12], "finish": "stop"},
+        "n2": {"prompt_ids": [1, 2], "token_ids": [20, 21], "finish": "stop"},
+        "n3": {"prompt_ids": [1, 2, 20], "token_ids": [30], "finish": "stop"},
+        "n4": {"prompt_ids": [1, 2, 20], "token_ids": [40, 41, 42, 43], "finish": "stop"},
+    }
+    recs = [{"tree_id": "t1", "task": "t1", "nodes": nodes}]
+    t_list = [{"tree_id": "t1", "task": "t1", "nodes": trajs}]
+
+    for w in (0.5, 1.0):
+        samples = tree_advantages(recs, t_list, global_adv_weight=w)
+        ids = [s.item_id for s in samples]
+        assert len(ids) == len(set(ids))
+        assert "t1:n2" in ids
+        assert all(abs(s.advantage) <= 1.0 + 1e-9 for s in samples)
+        assert advantage_stats(samples)["weighted_adv_sum"] == pytest.approx(0.0, abs=1e-6)
+
+    for all_r in ((0.0, 0.0, 0.0, 0.0), (1.0, 1.0, 1.0, 1.0)):
+        r_uni, t_uni = _symmetric_4leaf_tree(all_r)
+        assert tree_advantages(r_uni, t_uni, global_adv_weight=0.5) == []
+        assert tree_advantages(r_uni, t_uni, global_adv_weight=1.0) == []
 
 
 def test_extract_completion():

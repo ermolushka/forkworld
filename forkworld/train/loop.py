@@ -263,7 +263,12 @@ def run_training_loop(
                 seed=config.seed + step * 1000,
                 log=log,
             )
-            samples = tree_advantages(tree_records, tree_trajs, positive_only=config.positive_only)
+            samples = tree_advantages(
+                tree_records,
+                tree_trajs,
+                positive_only=config.positive_only,
+                global_adv_weight=config.global_adv_weight,
+            )
             tree_summary = summarize_trees(tree_records)
             rollout_stats = {
                 "tree_solve_rate": tree_summary["tree_solve_rate"],

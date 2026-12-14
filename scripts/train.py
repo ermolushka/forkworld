@@ -121,6 +121,8 @@ def main() -> None:
             "gate_c_both",
             "main_linear",
             "main_tree",
+            "main_tree_undamped",
+            "main_tree_hybrid",
             "main_both",
             "overfit_linear",
             "overfit_tree",

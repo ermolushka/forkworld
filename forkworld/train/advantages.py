@@ -133,10 +133,19 @@ def _segment_roots(nodes: dict[str, dict], values: dict[str, float | None]) -> d
     return segments
 
 
+def _is_valid_turn(turn: dict) -> bool:
+    if turn.get("finish") == "context_overflow":
+        return False
+    prompt_ids = turn.get("prompt_ids") or ()
+    token_ids = turn.get("token_ids") or ()
+    return bool(prompt_ids and token_ids)
+
+
 def tree_advantages(
     tree_records: list[dict],
     tree_trajectories: list[dict],
     positive_only: bool = False,
+    global_adv_weight: float = 0.0,
 ) -> list[TurnSample]:
     """Compute sibling-advantage TurnSamples for completed trees, without duplicating shared prefixes.
 
@@ -144,6 +153,10 @@ def tree_advantages(
     advantage from `compute_tree_values`. Nodes on the shared trunk above the first branch
     point (where sibling advantage is None) receive the across-tree leave-one-out group
     advantage when >= 2 trees for the same task have scored root values; otherwise 0.0.
+
+    When `global_adv_weight > 0.0`, blends the local sibling advantage with a tree-wide
+    leaf leave-one-out GRPO advantage propagated back along each leaf's ancestor path,
+    preserving prefix deduplication and zero weighted-advantage sum.
     """
     traj_by_tree: dict[str, dict] = {}
     for traj in tree_trajectories:
@@ -180,25 +193,103 @@ def tree_advantages(
         traj = traj_by_tree.get(tree_id)
         if not traj:
             continue
+        nodes = rec.get("nodes") or {}
         trunk_adv = trunk_advantages.get(idx, 0.0)
-        seg_roots = _segment_roots(rec.get("nodes") or {}, values)
-        by_seg: dict[str, list[TurnSample]] = {}
+        seg_roots = _segment_roots(nodes, values)
         node_trajs = traj.get("nodes", {})
-        for node_id, node_traj in node_trajs.items():
-            adv = advantages.get(node_id)
-            if adv is None:
-                adv = trunk_adv
-            if positive_only and adv <= ADV_EPS:
+
+        if global_adv_weight == 0.0:
+            by_seg: dict[str, list[TurnSample]] = {}
+            for node_id, node_traj in node_trajs.items():
+                adv = advantages.get(node_id)
+                if adv is None:
+                    adv = trunk_adv
+                if positive_only and adv <= ADV_EPS:
+                    continue
+                item = _make_sample(rec["task"], f"{tree_id}:{node_id}", node_traj, adv)
+                if item is not None:
+                    seg_id = seg_roots.get(node_id, "__trunk__")
+                    by_seg.setdefault(seg_id, []).append(item)
+            for seg_samples in by_seg.values():
+                seg_tokens = sum(len(s.token_ids) for s in seg_samples)
+                if seg_tokens > 0:
+                    w = 1.0 / seg_tokens
+                    samples.extend(replace(s, weight=w) for s in seg_samples)
+            continue
+
+        valid_trajs = {nid: nt for nid, nt in node_trajs.items() if _is_valid_turn(nt)}
+
+        # Sibling component
+        w_sib: dict[str, float] = {}
+        a_sib: dict[str, float] = {}
+        by_seg_ids: dict[str, list[tuple[str, float]]] = {}
+        for nid in valid_trajs:
+            sib_adv = advantages.get(nid)
+            if sib_adv is None:
+                sib_adv = trunk_adv
+            if abs(sib_adv) <= ADV_EPS:
                 continue
-            item = _make_sample(rec["task"], f"{tree_id}:{node_id}", node_traj, adv)
-            if item is not None:
-                seg_id = seg_roots.get(node_id, "__trunk__")
-                by_seg.setdefault(seg_id, []).append(item)
-        for seg_samples in by_seg.values():
-            seg_tokens = sum(len(s.token_ids) for s in seg_samples)
+            seg_id = seg_roots.get(nid, "__trunk__")
+            by_seg_ids.setdefault(seg_id, []).append((nid, float(sib_adv)))
+        for seg_entries in by_seg_ids.values():
+            seg_tokens = sum(len(valid_trajs[nid]["token_ids"]) for nid, _ in seg_entries)
             if seg_tokens > 0:
                 w = 1.0 / seg_tokens
-                samples.extend(replace(s, weight=w) for s in seg_samples)
+                for nid, sib_adv in seg_entries:
+                    w_sib[nid] = w
+                    a_sib[nid] = sib_adv
+
+        # Global leaf-LOO component
+        w_glob: dict[str, float] = {}
+        wa_glob: dict[str, float] = {}
+        parents_set = {
+            node.get("parent_id") for node in nodes.values() if node.get("parent_id") is not None
+        }
+        valid_leaves: list[tuple[str, list[str], int, float]] = []
+        for nid, node in nodes.items():
+            if nid in parents_set or node.get("reward") is None:
+                continue
+            path: list[str] = []
+            cur: str | None = nid
+            visited: set[str] = set()
+            while cur is not None and cur not in visited:
+                visited.add(cur)
+                if cur in valid_trajs:
+                    path.append(cur)
+                cur_node = nodes.get(cur)
+                cur = cur_node.get("parent_id") if cur_node is not None else None
+            path_tokens = sum(len(valid_trajs[p]["token_ids"]) for p in path)
+            if path_tokens > 0:
+                valid_leaves.append((nid, path, path_tokens, float(node["reward"])))
+
+        if len(valid_leaves) >= 2:
+            total_r = sum(r for _, _, _, r in valid_leaves)
+            m = len(valid_leaves)
+            for _leaf_id, path, path_tokens, r_i in valid_leaves:
+                leaf_adv = r_i - (total_r - r_i) / (m - 1)
+                if abs(leaf_adv) <= ADV_EPS:
+                    continue
+                inv_tokens = 1.0 / path_tokens
+                for nid in path:
+                    w_glob[nid] = w_glob.get(nid, 0.0) + inv_tokens
+                    wa_glob[nid] = wa_glob.get(nid, 0.0) + leaf_adv * inv_tokens
+
+        g = float(global_adv_weight)
+        s_coef = 1.0 - g
+        for nid, node_traj in valid_trajs.items():
+            wg = g * w_glob.get(nid, 0.0)
+            ws = s_coef * w_sib.get(nid, 0.0)
+            w_tot = wg + ws
+            if w_tot <= ADV_EPS:
+                continue
+            wa_tot = g * wa_glob.get(nid, 0.0) + ws * a_sib.get(nid, 0.0)
+            adv_tot = wa_tot / w_tot
+            if positive_only and adv_tot <= ADV_EPS:
+                continue
+            item = _make_sample(rec["task"], f"{tree_id}:{nid}", node_traj, adv_tot, weight=w_tot)
+            if item is not None:
+                samples.append(item)
+
     return samples
 
 
