@@ -3,21 +3,36 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Forkworld — Parallel Universes Tree Viewer</title>
+  <title>Forkworld — Parallel-Universe Agent RL Viewer</title>
+  <meta name="description" content="Forkable coding-agent sandboxes on Modal: explore parallel universes, pinpoint divergence, probe success curves, and train with Tree-GRPO." />
+  <meta property="og:title" content="Forkworld — Parallel-Universe Agent RL" />
+  <meta property="og:description" content="Copy-on-write sandbox snapshots turn linear agent rollouts into a tree of parallel universes. Explore divergence, success curves, and live what-if forks." />
+  <meta property="og:type" content="website" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Forkworld — Parallel-Universe Agent RL" />
+  <meta name="twitter:description" content="Explore parallel-universe coding-agent trees on Modal Sandboxes." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="logo">⑂</span>
-      <span class="title">Forkworld</span>
+      <span class="logo" aria-hidden="true">⑂</span>
+      <div class="brand-text">
+        <span class="title">Forkworld</span>
+        <span class="subtitle">Parallel-Universe Agent RL</span>
+      </div>
       <span id="mode-badge" class="badge badge-muted">Idle</span>
     </div>
     <div class="controls">
       <label class="control-label">
-        Run
+        <span>Run</span>
         <select id="run-select"></select>
       </label>
+      <button id="cinema-btn" class="btn btn-ghost" title="Toggle cinema mode (C)">Cinema</button>
+      <button id="share-btn" class="btn btn-secondary" title="Copy deep link to this tree">Share</button>
       <label class="btn btn-secondary file-btn">
         Load .jsonl
         <input id="offline-file" type="file" accept=".jsonl,.txt" hidden />
@@ -30,6 +45,9 @@
       <section id="run-summary" class="run-summary">
         <div class="empty-hint">Select a run or load a .jsonl log.</div>
       </section>
+      <div class="search-wrap">
+        <input id="tree-search" type="search" placeholder="Filter by task or bug…" autocomplete="off" />
+      </div>
       <div class="filter-bar">
         <button class="pill active" data-filter="all">All</button>
         <button class="pill" data-filter="mixed">Mixed</button>
@@ -50,7 +68,7 @@
           <div class="canvas-actions">
             <button id="jump-divergence" class="btn btn-amber btn-sm" hidden>Jump to divergence</button>
             <button id="zoom-out" class="btn btn-ghost btn-sm" title="Zoom out">−</button>
-            <button id="zoom-fit" class="btn btn-ghost btn-sm" title="Fit tree">Fit</button>
+            <button id="zoom-fit" class="btn btn-ghost btn-sm" title="Fit tree (F)">Fit</button>
             <button id="zoom-in" class="btn btn-ghost btn-sm" title="Zoom in">+</button>
           </div>
         </div>
@@ -58,25 +76,67 @@
 
       <div id="svg-wrap" class="svg-wrap">
         <svg id="tree-svg" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <filter id="glow-win" x="-30%" y="-30%" width="160%" height="160%">
+              <feGaussianBlur stdDeviation="3.2" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+            <filter id="glow-mixed" x="-30%" y="-30%" width="160%" height="160%">
+              <feGaussianBlur stdDeviation="2.5" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+            <filter id="glow-whatif" x="-30%" y="-30%" width="160%" height="160%">
+              <feGaussianBlur stdDeviation="2.8" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+            <filter id="glow-cyan" x="-30%" y="-30%" width="160%" height="160%">
+              <feGaussianBlur stdDeviation="3" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+            <linearGradient id="grad-win" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#22c55e" />
+              <stop offset="100%" stop-color="#4ade80" />
+            </linearGradient>
+            <linearGradient id="grad-mixed" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#f59e0b" />
+              <stop offset="100%" stop-color="#fbbf24" />
+            </linearGradient>
+          </defs>
           <g id="tree-viewport">
             <g id="edges-layer"></g>
             <g id="nodes-layer"></g>
           </g>
         </svg>
+        <div id="node-tooltip" class="node-tooltip" hidden></div>
         <div class="legend">
-          <span><i class="dot dot-running"></i> running</span>
-          <span><i class="dot dot-success"></i> solved</span>
-          <span><i class="dot dot-mixed"></i> mixed</span>
-          <span><i class="dot dot-failed"></i> failed</span>
-          <span><i class="dot dot-diff"></i> edited file</span>
-          <span><i class="dot dot-whatif"></i> what-if</span>
+          <div class="legend-items">
+            <span><i class="dot dot-running"></i> running</span>
+            <span><i class="dot dot-success"></i> solved</span>
+            <span><i class="dot dot-mixed"></i> mixed</span>
+            <span><i class="dot dot-failed"></i> failed</span>
+            <span><i class="dot dot-diff"></i> edited</span>
+            <span><i class="dot dot-whatif"></i> what-if</span>
+          </div>
+          <div class="legend-keys">Space Play · ←/→ Step · D Divergence · F Fit · C Cinema</div>
         </div>
       </div>
 
       <div class="replay-bar">
         <button id="play-btn" class="btn btn-primary btn-sm">Play</button>
-        <button id="step-back" class="btn btn-ghost btn-sm" title="Step back">◀</button>
-        <button id="step-fwd" class="btn btn-ghost btn-sm" title="Step forward">▶</button>
+        <button id="step-back" class="btn btn-ghost btn-sm" title="Step back (←)">◀</button>
+        <button id="step-fwd" class="btn btn-ghost btn-sm" title="Step forward (→)">▶</button>
         <select id="speed-select" class="speed-select" title="Replay speed">
           <option value="1">1x</option>
           <option value="2">2x</option>
@@ -107,6 +167,8 @@
       <div id="tab-whatif" class="tab-panel"></div>
     </aside>
   </main>
+
+  <div id="toast" class="toast" hidden></div>
 
   <script src="/static/app.js"></script>
 </body>

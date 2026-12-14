@@ -6,7 +6,11 @@
     currentRun: null,
     trees: [],
     filter: "all",
+    searchQuery: "",
     currentTreeId: null,
+    activeTab: "action",
+    pendingUrl: null,
+    toastTimer: null,
     offlineMode: false,
     events: [],
     treeDone: false,
@@ -58,6 +62,59 @@
 
   function pct(val) {
     return val == null ? "—" : `${(val * 100).toFixed(1)}%`;
+  }
+
+  function showToast(msg) {
+    const el = $("toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = false;
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      el.hidden = true;
+    }, 2200);
+  }
+
+  function syncUrl() {
+    if (state.offlineMode) return;
+    try {
+      const url = new URL(window.location.href);
+      if (state.currentRun) url.searchParams.set("run", state.currentRun);
+      else url.searchParams.delete("run");
+      if (state.currentTreeId) url.searchParams.set("tree", state.currentTreeId);
+      else url.searchParams.delete("tree");
+      if (state.selectedNodeId) url.searchParams.set("node", state.selectedNodeId);
+      else url.searchParams.delete("node");
+      if (state.activeTab && state.activeTab !== "action") url.searchParams.set("tab", state.activeTab);
+      else url.searchParams.delete("tab");
+      if (document.body.classList.contains("cinema-mode")) url.searchParams.set("cinema", "1");
+      else url.searchParams.delete("cinema");
+      window.history.replaceState({}, "", url.toString());
+    } catch {
+      // ignore
+    }
+  }
+
+  function toggleCinema(forceVal = null) {
+    const next = forceVal != null ? Boolean(forceVal) : !document.body.classList.contains("cinema-mode");
+    document.body.classList.toggle("cinema-mode", next);
+    const btn = $("cinema-btn");
+    if (btn) btn.classList.toggle("active", next);
+    syncUrl();
+    setTimeout(() => {
+      const { nodes, children } = buildTreeState(state.events, state.cursor, activeWhatifEvents());
+      fitTree(layoutTree(nodes, children));
+    }, 240);
+  }
+
+  function pickDefaultTree(trees) {
+    if (!trees || !trees.length) return null;
+    const ranked = [...trees].sort((a, b) => {
+      const aScore = (a.any_solved ? 100 : 0) + (a.mixed_branch_points || 0) * 10 + (a.steps_saved || 0) * 0.01;
+      const bScore = (b.any_solved ? 100 : 0) + (b.mixed_branch_points || 0) * 10 + (b.steps_saved || 0) * 0.01;
+      return bScore - aScore;
+    });
+    return ranked[0].tree_id;
   }
 
   async function fetchJson(url) {
@@ -191,8 +248,8 @@
   }
 
   function layoutTree(nodes, children) {
-    const DX = 148;
-    const DY = 58;
+    const DX = 164;
+    const DY = 66;
     const pos = new Map();
     const roots = [];
     for (const [nid, n] of nodes) {
@@ -235,18 +292,18 @@
 
   function nodeColors(node, val, isMixed) {
     if (node.status === "running") {
-      return { fill: "#132933", stroke: "#39c5cf", cls: "node-running" };
+      return { fill: "#0c2530", stroke: "#22d3ee", accent: "#22d3ee", cls: "node-running" };
     }
     if (node.status === "error" || node.status === "pruned") {
-      return { fill: "#21262d", stroke: "#6e7681", cls: "" };
+      return { fill: "#131823", stroke: "#475569", accent: "#64748b", cls: "node-failed" };
     }
     if (node.status === "success" || val === 1) {
-      return { fill: "#132e1e", stroke: "#3fb950", cls: "" };
+      return { fill: "#0d261a", stroke: "#22c55e", accent: "#4ade80", cls: "" };
     }
     if (val != null && val > 0 && val < 1) {
-      return { fill: "#2e2412", stroke: "#d29922", cls: isMixed ? "node-mixed" : "" };
+      return { fill: "#261c0b", stroke: "#f59e0b", accent: "#fbbf24", cls: isMixed ? "node-mixed" : "" };
     }
-    return { fill: "#241619", stroke: "#7a3535", cls: "" };
+    return { fill: "#1f1218", stroke: "#881337", accent: "#f43f5e", cls: "node-failed" };
   }
 
   function applyTransform() {
@@ -262,9 +319,9 @@
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (const p of pos.values()) {
       minX = Math.min(minX, p.x);
-      maxX = Math.max(maxX, p.x + 112);
-      minY = Math.min(minY, p.y - 20);
-      maxY = Math.max(maxY, p.y + 24);
+      maxX = Math.max(maxX, p.x + 132);
+      minY = Math.min(minY, p.y - 24);
+      maxY = Math.max(maxY, p.y + 28);
     }
     const w = Math.max(1, maxX - minX);
     const h = Math.max(1, maxY - minY);
@@ -294,8 +351,8 @@
     nodesLayer.innerHTML = "";
 
     const NS = "http://www.w3.org/2000/svg";
-    const W = 108;
-    const H = 36;
+    const W = 126;
+    const H = 42;
 
     for (const [nid, node] of nodes) {
       if (node.parent_id == null || !pos.has(node.parent_id) || !pos.has(nid)) continue;
@@ -306,17 +363,30 @@
       const x2 = p2.x;
       const y2 = p2.y;
       const mx = (x1 + x2) / 2;
+      const dAttr = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
 
       const path = document.createElementNS(NS, "path");
-      path.setAttribute("d", `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`);
+      path.setAttribute("d", dAttr);
       const val = values.get(nid);
       let edgeCls = "edge";
+      const isWin = !node.whatif_id && (val === 1 || node.status === "success");
       if (node.whatif_id) edgeCls += " edge-whatif";
-      else if (val === 1 || node.status === "success") edgeCls += " edge-win";
+      else if (isWin) edgeCls += " edge-win";
       else if (val != null && val > 0 && val < 1) edgeCls += " edge-mixed";
+      else if (node.status !== "running") edgeCls += " edge-failed";
       path.setAttribute("class", edgeCls);
       edgesLayer.appendChild(path);
+
+      if (isWin) {
+        const flow = document.createElementNS(NS, "path");
+        flow.setAttribute("d", dAttr);
+        flow.setAttribute("class", "edge-flow");
+        edgesLayer.appendChild(flow);
+      }
     }
+
+    const tooltip = $("node-tooltip");
+    const svgWrap = $("svg-wrap");
 
     for (const [nid, node] of nodes) {
       const p = pos.get(nid);
@@ -335,6 +405,29 @@
         e.stopPropagation();
         selectNode(nid);
       });
+      g.addEventListener("mouseenter", (e) => {
+        if (!tooltip || !svgWrap) return;
+        const adv = advantages.get(nid);
+        const obs = (node.observation_summary || node.observation || "").replace(/\s+/g, " ").slice(0, 120);
+        tooltip.innerHTML = `
+          <div class="tooltip-title">${esc(nid)} · ${esc(actionBadge(node))}</div>
+          <div class="tooltip-meta">d=${node.depth ?? 0} · V=${val != null ? val.toFixed(2) : "—"} · A=${adv != null ? (adv >= 0 ? "+" : "") + adv.toFixed(2) : "—"}${node.diff ? " · edited" : ""}</div>
+          ${obs ? `<div class="tooltip-obs">${esc(obs)}</div>` : ""}
+        `;
+        const rect = svgWrap.getBoundingClientRect();
+        tooltip.style.left = `${Math.min(rect.width - 290, Math.max(10, e.clientX - rect.left + 14))}px`;
+        tooltip.style.top = `${Math.min(rect.height - 110, Math.max(10, e.clientY - rect.top + 14))}px`;
+        tooltip.hidden = false;
+      });
+      g.addEventListener("mousemove", (e) => {
+        if (!tooltip || tooltip.hidden || !svgWrap) return;
+        const rect = svgWrap.getBoundingClientRect();
+        tooltip.style.left = `${Math.min(rect.width - 290, Math.max(10, e.clientX - rect.left + 14))}px`;
+        tooltip.style.top = `${Math.min(rect.height - 110, Math.max(10, e.clientY - rect.top + 14))}px`;
+      });
+      g.addEventListener("mouseleave", () => {
+        if (tooltip) tooltip.hidden = true;
+      });
 
       if (isCollapse) {
         const ch = document.createElementNS(NS, "rect");
@@ -342,16 +435,16 @@
         ch.setAttribute("y", -6);
         ch.setAttribute("width", W + 12);
         ch.setAttribute("height", H + 12);
-        ch.setAttribute("rx", 11);
+        ch.setAttribute("rx", 13);
         ch.setAttribute("class", "collapse-halo");
         g.appendChild(ch);
       } else if (isMixed) {
         const halo = document.createElementNS(NS, "rect");
-        halo.setAttribute("x", -4);
-        halo.setAttribute("y", -4);
-        halo.setAttribute("width", W + 8);
-        halo.setAttribute("height", H + 8);
-        halo.setAttribute("rx", 10);
+        halo.setAttribute("x", -5);
+        halo.setAttribute("y", -5);
+        halo.setAttribute("width", W + 10);
+        halo.setAttribute("height", H + 10);
+        halo.setAttribute("rx", 13);
         halo.setAttribute("class", "div-halo");
         g.appendChild(halo);
       }
@@ -360,41 +453,51 @@
       rect.setAttribute("width", W);
       rect.setAttribute("height", H);
       rect.setAttribute("fill", colors.fill);
-      rect.setAttribute("stroke", node.whatif_id && node.status === "running" ? "#bc8cff" : colors.stroke);
+      rect.setAttribute("stroke", node.whatif_id && node.status === "running" ? "#c084fc" : colors.stroke);
       rect.setAttribute("class", "node-rect");
       g.appendChild(rect);
 
+      // Left semantic accent bar
+      const strip = document.createElementNS(NS, "rect");
+      strip.setAttribute("x", 0);
+      strip.setAttribute("y", 4);
+      strip.setAttribute("width", 3.5);
+      strip.setAttribute("height", H - 8);
+      strip.setAttribute("rx", 2);
+      strip.setAttribute("fill", node.whatif_id ? "#c084fc" : colors.accent);
+      g.appendChild(strip);
+
       const label = document.createElementNS(NS, "text");
-      label.setAttribute("x", 8);
-      label.setAttribute("y", 15);
+      label.setAttribute("x", 10);
+      label.setAttribute("y", 17);
       label.setAttribute("class", "node-label");
       const shortId = node.whatif_id ? nid.replace(`${node.whatif_id}_`, "wi:") : nid;
       label.textContent = `${shortId} · ${actionBadge(node)}`;
       g.appendChild(label);
 
       const sub = document.createElementNS(NS, "text");
-      sub.setAttribute("x", 8);
-      sub.setAttribute("y", 28);
+      sub.setAttribute("x", 10);
+      sub.setAttribute("y", 32);
       sub.setAttribute("class", "node-sub");
-      const vTxt = val != null ? `V=${val.toFixed(2)}` : `d=${node.depth}`;
-      const adv = advantages.get(nid);
-      const aTxt = adv != null ? ` A=${adv >= 0 ? "+" : ""}${adv.toFixed(2)}` : "";
-      sub.textContent = `${vTxt}${aTxt}`;
+      sub.textContent = val != null ? `V=${val.toFixed(2)}` : `d=${node.depth}`;
       g.appendChild(sub);
 
-      if (node.diff) {
+      const adv = advantages.get(nid);
+      if (adv != null) {
+        const advText = document.createElementNS(NS, "text");
+        advText.setAttribute("x", 58);
+        advText.setAttribute("y", 32);
+        advText.setAttribute("class", adv > 0 ? "node-adv-pos" : adv < 0 ? "node-adv-neg" : "node-sub");
+        advText.textContent = `A=${adv >= 0 ? "+" : ""}${adv.toFixed(2)}`;
+        g.appendChild(advText);
+      }
+
+      if (node.diff || node.whatif_id) {
         const dot = document.createElementNS(NS, "circle");
-        dot.setAttribute("cx", W - 9);
-        dot.setAttribute("cy", 9);
+        dot.setAttribute("cx", W - 10);
+        dot.setAttribute("cy", 11);
         dot.setAttribute("r", 3.5);
-        dot.setAttribute("fill", node.whatif_id ? "#bc8cff" : "#a371f7");
-        g.appendChild(dot);
-      } else if (node.whatif_id) {
-        const dot = document.createElementNS(NS, "circle");
-        dot.setAttribute("cx", W - 9);
-        dot.setAttribute("cy", 9);
-        dot.setAttribute("r", 3.5);
-        dot.setAttribute("fill", "#bc8cff");
+        dot.setAttribute("fill", node.whatif_id ? "#c084fc" : "#a78bfa");
         g.appendChild(dot);
       }
 
@@ -469,6 +572,7 @@
 
   async function selectNode(nid) {
     state.selectedNodeId = nid;
+    syncUrl();
     const { nodes, children, values, advantages } = buildTreeState(
       state.events,
       state.cursor,
@@ -717,6 +821,10 @@
 
     const sorted = [...points].sort((a, b) => a.depth - b.depth);
     const poly = sorted.map((p) => `${sx(p.depth)},${sy(p.rate)}`).join(" ");
+    const areaPath =
+      sorted.length >= 2
+        ? `M ${sx(sorted[0].depth)} ${H - padB} L ${sorted.map((p) => `${sx(p.depth)} ${sy(p.rate)}`).join(" L ")} L ${sx(sorted[sorted.length - 1].depth)} ${H - padB} Z`
+        : "";
     const ciBars = sorted
       .map((p) => {
         const x = sx(p.depth);
@@ -740,10 +848,17 @@
 
     return `
       <svg class="curve-svg" viewBox="0 0 ${W} ${H}">
+        <defs>
+          <linearGradient id="curve-area-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28" />
+            <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.0" />
+          </linearGradient>
+        </defs>
         ${gridLines}
         ${collapseRect}
         <line class="curve-axis" x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" />
         <line class="curve-axis" x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" />
+        ${areaPath ? `<path class="curve-area" d="${areaPath}" />` : ""}
         ${sorted.length >= 2 ? `<polyline class="curve-line" points="${poly}" />` : ""}
         ${ciBars}
         ${ptsSvg}
@@ -1155,12 +1270,14 @@
   }
 
   function activateTab(name) {
+    state.activeTab = name;
     for (const b of document.querySelectorAll(".tab")) {
       b.classList.toggle("active", b.dataset.tab === name);
     }
     for (const p of document.querySelectorAll(".tab-panel")) {
       p.classList.toggle("active", p.id === `tab-${name}`);
     }
+    syncUrl();
   }
 
   function stopReplay() {
@@ -1232,10 +1349,15 @@
   }
 
   function renderTreeList() {
+    const q = (state.searchQuery || "").trim().toLowerCase();
     const filtered = state.trees.filter((t) => {
-      if (state.filter === "mixed") return t.mixed_branch_points > 0;
-      if (state.filter === "solved") return t.any_solved;
-      if (state.filter === "failed") return !t.any_solved;
+      if (state.filter === "mixed" && !(t.mixed_branch_points > 0)) return false;
+      if (state.filter === "solved" && !t.any_solved) return false;
+      if (state.filter === "failed" && t.any_solved) return false;
+      if (q) {
+        const hay = `${t.tree_id} ${(t.bugs || []).join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
 
@@ -1287,8 +1409,11 @@
       <div class="stat-box"><div class="stat-label">Model</div><div class="stat-val" style="font-size:11px;">${esc((cfg.model || "—").split("/").pop())}</div></div>
     `;
     renderTreeList();
-    if (state.trees.length) {
-      await selectTree(state.trees[0].tree_id);
+    const requestedTree = state.pendingUrl?.tree;
+    if (requestedTree && state.trees.some((t) => t.tree_id === requestedTree)) {
+      await selectTree(requestedTree);
+    } else if (state.trees.length) {
+      await selectTree(pickDefaultTree(state.trees));
     }
   }
 
@@ -1319,6 +1444,17 @@
     setModeBadge(state.treeDone ? "Completed" : "Running", state.treeDone ? "badge-green" : "badge-cyan");
     $("live-btn").hidden = false;
     $("live-btn").onclick = () => connectStream(state.currentRun, treeId, state.events.length);
+
+    if (state.pendingUrl?.node) {
+      state.selectedNodeId = state.pendingUrl.node;
+      state.pendingUrl.node = null;
+    }
+    if (state.pendingUrl?.tab) {
+      activateTab(state.pendingUrl.tab);
+      state.pendingUrl.tab = null;
+    }
+    state.pendingUrl = null;
+    syncUrl();
 
     renderTree(true);
     refreshCurves(state.currentRun, treeId);
@@ -1352,6 +1488,56 @@
 
   function wireEvents() {
     $("run-select").addEventListener("change", (e) => selectRun(e.target.value));
+    const searchEl = $("tree-search");
+    if (searchEl) {
+      searchEl.addEventListener("input", (e) => {
+        state.searchQuery = e.target.value;
+        renderTreeList();
+      });
+    }
+    const cinemaBtn = $("cinema-btn");
+    if (cinemaBtn) {
+      cinemaBtn.addEventListener("click", () => toggleCinema());
+    }
+    const shareBtn = $("share-btn");
+    if (shareBtn) {
+      shareBtn.addEventListener("click", async () => {
+        syncUrl();
+        try {
+          await navigator.clipboard.writeText(window.location.href);
+          showToast("Link copied to clipboard");
+        } catch {
+          showToast("URL updated in address bar");
+        }
+      });
+    }
+    window.addEventListener("keydown", (e) => {
+      const tag = e.target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (state.playing) stopReplay();
+        else startReplay();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        stopReplay();
+        state.cursor = Math.max(0, state.cursor - 1);
+        renderTree(false);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        stopReplay();
+        state.cursor = Math.min(state.events.length, state.cursor + 1);
+        renderTree(false);
+      } else if (e.key === "f" || e.key === "F") {
+        const { nodes, children } = buildTreeState(state.events, state.cursor, activeWhatifEvents());
+        fitTree(layoutTree(nodes, children));
+      } else if (e.key === "d" || e.key === "D") {
+        const jumpBtn = $("jump-divergence");
+        if (jumpBtn && !jumpBtn.hidden) jumpBtn.click();
+      } else if (e.key === "c" || e.key === "C") {
+        toggleCinema();
+      }
+    });
     $("offline-file").addEventListener("change", (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
@@ -1442,6 +1628,19 @@
 
   async function init() {
     wireEvents();
+    const params = new URLSearchParams(window.location.search);
+    const reqRun = params.get("run");
+    const reqTree = params.get("tree");
+    const reqNode = params.get("node");
+    const reqTab = params.get("tab");
+    if (params.get("cinema") === "1") {
+      document.body.classList.add("cinema-mode");
+      const btn = $("cinema-btn");
+      if (btn) btn.classList.add("active");
+    }
+    if (reqTree || reqNode || reqTab) {
+      state.pendingUrl = { tree: reqTree, node: reqNode, tab: reqTab };
+    }
     try {
       state.capabilities = await fetchJson("/api/capabilities");
     } catch {
@@ -1455,7 +1654,10 @@
         .map((r) => `<option value="${esc(r.run_id)}">${esc(r.run_id)} (${r.trees_done ?? 0} trees)</option>`)
         .join("");
       if (state.runs.length) {
-        await selectRun(state.runs[0].run_id);
+        const initialRun =
+          reqRun && state.runs.some((r) => r.run_id === reqRun) ? reqRun : state.runs[0].run_id;
+        sel.value = initialRun;
+        await selectRun(initialRun);
       } else {
         setModeBadge("No Runs", "badge-muted");
       }
